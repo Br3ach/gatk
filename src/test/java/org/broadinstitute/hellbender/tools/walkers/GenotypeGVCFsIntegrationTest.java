@@ -3309,6 +3309,44 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         return reference;
     }
 
+    @DataProvider
+    public Object[][] triploidPGTTraversalModes() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "triploidPGTTraversalModes")
+    public void testTriploidHomVarPGTIsPreserved(final boolean forced) throws IOException {
+        final File reference = createTempFile("triploidPGT", ".fa");
+        try (final var writer = new FastaReferenceWriterBuilder().setFastaFile(reference.toPath())
+                .setMakeFaiOutput(true).setMakeDictOutput(true).build()) {
+            final String bases = "A".repeat(60) + "GAAGTCC" + "A".repeat(53);
+            writer.appendSequence("fabricated", "", bases.getBytes(StandardCharsets.US_ASCII));
+        }
+        final File input = createTempFile("triploidPGT", ".g.vcf");
+        Files.copy(getTestFile("triploid-pgt.g.vcf").toPath(), input.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        runCommandLine(new ArgumentsBuilder().addInput(input).getArgsList(), "IndexFeatureFile");
+
+        final File output = createTempFile("triploidPGT", ".vcf");
+        final SimpleInterval locus = new SimpleInterval("fabricated", 61, 61);
+        final ArgumentsBuilder args = new ArgumentsBuilder().addReference(reference).addVCF(input)
+                .addInterval(locus).addOutput(output);
+        if (forced) {
+            args.add(GenotypeGVCFs.FORCE_OUTPUT_INTERVALS_NAME, locus.toString());
+        }
+        runCommandLine(args);
+
+        final List<VariantContext> records = VariantContextTestUtils.getVariantContexts(output);
+        Assert.assertEquals(records.size(), 1);
+        final VariantContext call = records.get(0);
+        Assert.assertEquals(call.getStart(), 61);
+        final Genotype gt = call.getGenotype("synthetic");
+        Assert.assertTrue(gt.isPhased());
+        Assert.assertEquals(gt.getAlleles(), List.of(Allele.ALT_G, Allele.ALT_G, Allele.ALT_G));
+        Assert.assertEquals(call.getAttributeAsInt(VCFConstants.ALLELE_COUNT_KEY, -1), 3);
+        Assert.assertEquals(call.getAttributeAsInt(VCFConstants.ALLELE_NUMBER_KEY, -1), 3);
+        Assert.assertEquals(gt.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY), "1|1|1");
+    }
+
     @Test
     public void testForceOutputWithSpanningDeletion() {
         final File input = getTestFile("leadingDeletion.g.vcf");

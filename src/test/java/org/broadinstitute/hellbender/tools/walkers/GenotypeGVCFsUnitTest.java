@@ -133,6 +133,22 @@ public class GenotypeGVCFsUnitTest extends GATKBaseTest {
         Assert.assertEquals(homRefAfterCleaning.getAnyAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY), "0|0");
     }
 
+    @DataProvider
+    public Object[][] nonDiploidPloidy() {
+        return new Object[][]{{1}, {3}, {4}};
+    }
+
+    @Test(dataProvider = "nonDiploidPloidy")
+    public void testNonDiploidHomVarPGTIsPreserved(final int ploidy) {
+        final String pgt = String.join("|", Collections.nCopies(ploidy, "1"));
+        final List<Allele> alleles = Collections.nCopies(ploidy, ALT);
+        final VariantContext vc = getHetWithGenotype(generateGenotypes(b -> b.alleles(alleles)
+                .attribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY, pgt)));
+        final Genotype cleaned = GenotypeGVCFsEngine.cleanupGenotypeAnnotations(vc, false, false).get(0);
+        Assert.assertEquals(cleaned.getAlleles(), alleles);
+        Assert.assertEquals(cleaned.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY), pgt);
+    }
+
     @Test
     public void testRGQ0IsNoCall(){
         final List<Allele> noCall = GATKVariantContextUtils.noCallAlleles(2);
