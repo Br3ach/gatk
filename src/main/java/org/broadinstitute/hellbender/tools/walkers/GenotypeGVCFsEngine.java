@@ -208,6 +208,7 @@ public class GenotypeGVCFsEngine
         // For monomorphic sites we need to make sure e.g. the hom ref genotypes are created and only then are passed to the annotation engine.
         // We could theoretically make 2 passes to re-create the genotypes, but that gets extremely expensive with large sample sizes.
         // Note that we also check depth because the previous conditions were also contingent on depth
+        final boolean allowFallbackAD = outputHeader.hasFormatLine(VCFConstants.GENOTYPE_ALLELE_DEPTHS);
         if (result.isPolymorphicInSamples()  && result.getAttributeAsInt(VCFConstants.DEPTH_KEY,0) > 0) {
             // For polymorphic sites we need to make sure e.g. the SB tag is sent to the annotation engine and then removed later.
             final VariantContextBuilder vcBuilder = new VariantContextBuilder(result);
@@ -216,11 +217,12 @@ public class GenotypeGVCFsEngine
             final VariantContext call = removeStaleGqSummaries(originalVC, vcBuilder.make());
             final VariantContext annotated = annotateOutput
                     ? annotationEngine.annotateContext(call, features, ref, null, a -> true) : call;
-            return new VariantContextBuilder(annotated).genotypes(cleanupGenotypeAnnotations(annotated, false, keepSB)).make();
+            return new VariantContextBuilder(annotated)
+                    .genotypes(cleanupGenotypeAnnotations(annotated, false, keepSB, false, allowFallbackAD)).make();
         } else if (includeNonVariants) {
             // For monomorphic sites we need to make sure e.g. the hom ref genotypes are created and only then are passed to the annotation engine.
             final VariantContext cleaned = new VariantContextBuilder(result)
-                    .genotypes(cleanupGenotypeAnnotations(result, true, false, preserveForcedCalls)).make();
+                    .genotypes(cleanupGenotypeAnnotations(result, true, false, preserveForcedCalls, allowFallbackAD)).make();
             final VariantContext preannotated = removeStaleGqSummaries(originalVC, cleaned);
             final boolean annotatePreservedCounts = preserveForcedCalls && !result.isVariant()
                     && annotationEngine.getInfoAnnotations().stream().anyMatch(ChromosomeCounts.class::isInstance);
@@ -648,7 +650,7 @@ public class GenotypeGVCFsEngine
     /**
      * Cleans up genotype-level annotations that need to be updated.
      * 1. move MIN_DP to DP if present
-     * 2. propagate DP to AD if not present
+     * 2. propagate DP to AD if missing and AD is declared in the output header
      * 3. remove SB if present
      * 4. move GQ to RGQ if the site is monomorphic
      *
@@ -662,8 +664,15 @@ public class GenotypeGVCFsEngine
         return cleanupGenotypeAnnotations(vc, createRefGTs, keepSB, false);
     }
 
+    @VisibleForTesting
+    static List<Genotype> cleanupGenotypeAnnotations(final VariantContext vc, final boolean createRefGTs,
+                                                     final boolean keepSB, final boolean preserveForcedCalls) {
+        return cleanupGenotypeAnnotations(vc, createRefGTs, keepSB, preserveForcedCalls, true);
+    }
+
     private static List<Genotype> cleanupGenotypeAnnotations(final VariantContext vc, final boolean createRefGTs,
-                                                            final boolean keepSB, final boolean preserveForcedCalls) {
+                                                            final boolean keepSB, final boolean preserveForcedCalls,
+                                                            final boolean allowFallbackAD) {
         final GenotypesContext oldGTs = vc.getGenotypes();
         final List<Genotype> recoveredGs = new ArrayList<>(oldGTs.size());
         for ( final Genotype oldGT : oldGTs ) {
@@ -684,7 +693,7 @@ public class GenotypeGVCFsEngine
             }
 
             // Unresolved copies do not provide reference-depth evidence.
-            if (!oldGT.hasAD() && oldGT.isCalled() && !oldGT.isMixed() && vc.isVariant() && depth > 0) {
+            if (allowFallbackAD && !oldGT.hasAD() && oldGT.isCalled() && !oldGT.isMixed() && vc.isVariant() && depth > 0) {
                 final int[] AD = new int[vc.getNAlleles()];
                 AD[0] = depth;
                 builder.AD(AD);
