@@ -20,3 +20,5 @@ src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/sin
 src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/native-double-star.fa text eol=lf
 src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/native-double-star.fa.fai text eol=lf
 src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/native-double-star.dict text eol=lf
+src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/two-sample-somatic-phase.g.vcf text eol=lf
+src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/threeSamples.MT.vcf text eol=lf
