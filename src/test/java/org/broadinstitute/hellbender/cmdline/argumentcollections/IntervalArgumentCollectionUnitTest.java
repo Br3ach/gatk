@@ -1,5 +1,7 @@
 package org.broadinstitute.hellbender.cmdline.argumentcollections;
 
+import htsjdk.samtools.SAMSequenceDictionary;
+import htsjdk.samtools.SAMSequenceRecord;
 import org.broadinstitute.barclay.argparser.ArgumentCollection;
 import org.broadinstitute.barclay.argparser.CommandLineException;
 import org.broadinstitute.barclay.argparser.CommandLineParser;
@@ -16,6 +18,9 @@ import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -85,6 +90,23 @@ public final class IntervalArgumentCollectionUnitTest extends GATKBaseTest {
         iac.excludeIntervalStrings.add("1:90-200");
         Assert.assertTrue(iac.intervalsSpecified());
         Assert.assertEquals(iac.getIntervals(hg19GenomeLocParser.getSequenceDictionary()), Arrays.asList(new SimpleInterval("1", 1, 89)));
+    }
+
+    @Test
+    public void testLookbackExclusionsUseTraversalSnapshot() throws IOException {
+        final SAMSequenceDictionary dictionary = new SAMSequenceDictionary(List.of(new SAMSequenceRecord("fabricated", 120)));
+        final Path exclusionFile = createTempFile("traversal-exclusions", ".intervals").toPath();
+        Files.writeString(exclusionFile, "fabricated:61-64\n");
+        final IntervalArgumentCollection iac = new OptionalIntervalArgumentCollection();
+        iac.addToIntervalStrings("fabricated:61-65");
+        iac.excludeIntervalStrings.add(exclusionFile.toString());
+        Assert.assertEquals(iac.getIntervals(dictionary), List.of(new SimpleInterval("fabricated", 65, 65)));
+
+        Files.writeString(exclusionFile, "fabricated:62-64\n");
+        final List<GenomeLoc> exclusions = iac.getExcludedIntervals();
+        Assert.assertEquals(exclusions.stream().map(SimpleInterval::new).toList(),
+                List.of(new SimpleInterval("fabricated", 61, 64)));
+        Assert.assertThrows(UnsupportedOperationException.class, exclusions::clear);
     }
 
     @Test(dataProvider = "optionalOrNot")

@@ -37,6 +37,8 @@ import org.broadinstitute.hellbender.utils.IntervalMergingRule;
 import org.broadinstitute.hellbender.utils.IntervalSetRule;
 import org.broadinstitute.hellbender.utils.IntervalUtils;
 import org.broadinstitute.hellbender.utils.SimpleInterval;
+import org.broadinstitute.hellbender.utils.io.IOUtils;
+import org.broadinstitute.hellbender.utils.variant.GATKVCFConstants;
 import org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils;
 import org.broadinstitute.hellbender.tools.walkers.annotator.allelespecific.ReducibleAnnotation;
 import org.broadinstitute.hellbender.utils.variant.writers.IntervalFilteringVcfWriter;
@@ -48,6 +50,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 import static org.broadinstitute.hellbender.utils.variant.writers.IntervalFilteringVcfWriter.Mode.STARTS_IN;
@@ -221,6 +225,8 @@ public final class GenotypeGVCFs extends VariantLocusWalker {
     private boolean forceOutputIntervalsPresent;
 
     private GenotypeGVCFsEngine gvcfEngine;
+    private OverlapDetector<GenomeLoc> skippedParentExclusions;
+    private Locatable previousTraversalLocus;
 
     /**
      * Get the largest interval per contig that contains the intervals specified on the command line.
@@ -295,6 +301,12 @@ public final class GenotypeGVCFs extends VariantLocusWalker {
 
         forceOutputIntervals = OverlapDetector.create(forceOutputLocs.toList());
 
+        // GenomicsDB overlap queries can hide the original start of a spanning deletion.
+        if (forceOutputIntervalsPresent && !somaticInput && hasUserSuppliedIntervals()
+                && !IOUtils.isGenomicsDBPath(getDrivingVariantsFeatureInput().getFeaturePath())) {
+            skippedParentExclusions = OverlapDetector.create(intervalArgumentCollection.getExcludedIntervals());
+        }
+
         if (!(includeNonVariants || forceOutputIntervalsPresent)) {
             changeTraversalModeToByVariant();
         }
@@ -332,7 +344,14 @@ public final class GenotypeGVCFs extends VariantLocusWalker {
 
     @Override
     public void apply(final Locatable loc, List<VariantContext> variants, ReadsContext reads, ReferenceContext ref, FeatureContext features) {
-
+        if (skippedParentExclusions != null) {
+            final int previousStart = previousTraversalLocus != null && loc.contigsMatch(previousTraversalLocus)
+                    ? previousTraversalLocus.getStart() : 0;
+            if (loc.getStart() - previousStart > 1) {
+                genotypeSkippedDeletionParents(loc, variants, ref, features, previousStart);
+            }
+            previousTraversalLocus = loc;
+        }
         final boolean inForceOutputIntervals = forceOutputIntervalsPresent && forceOutputIntervals.overlapsAny(loc);
         final boolean forceOutput = includeNonVariants || inForceOutputIntervals;
         final VariantContext regenotypedVC = gvcfEngine.callRegion(loc, variants, ref, features, merger, somaticInput, tlodThreshold, sqThreshold, afTolerance, forceOutput);
@@ -342,6 +361,46 @@ public final class GenotypeGVCFs extends VariantLocusWalker {
                 vcfWriter.add(regenotypedVC);
             }
         }
+    }
+
+    private void genotypeSkippedDeletionParents(final Locatable loc, final List<VariantContext> variants,
+                                                final ReferenceContext ref, final FeatureContext features, final int previousStart) {
+        final String contig = loc.getContig();
+        final TreeSet<Integer> pending = new TreeSet<>();
+        final Map<Integer, List<VariantContext>> parents = new TreeMap<>();
+        pending.add(loc.getStart());
+        // Discover progressively earlier dependencies before changing the coordinate-ordered deletion history.
+        while (!pending.isEmpty()) {
+            final int start = pending.pollLast();
+            final List<VariantContext> overlapping;
+            if (start == loc.getStart()) {
+                overlapping = variants;
+            } else {
+                overlapping = features.getValues(getDrivingVariantsFeatureInput(), new SimpleInterval(contig, start, start));
+                if (overlapping.stream().noneMatch(vc -> vc.getStart() == start && hasConcreteDeletion(vc))) {
+                    continue;
+                }
+                parents.put(start, overlapping);
+            }
+            for (final VariantContext vc : overlapping) {
+                final int parentStart = vc.getStart();
+                if (parentStart > previousStart && parentStart < start && hasConcreteDeletion(vc)
+                        && !skippedParentExclusions.overlapsAny(new SimpleInterval(contig, parentStart, parentStart))) {
+                    pending.add(parentStart);
+                }
+            }
+        }
+        parents.forEach((start, overlapping) -> {
+            final SimpleInterval parent = new SimpleInterval(contig, start, start);
+            // Only the accepted sample calls enter history. Skipped parents have no writer entry.
+            gvcfEngine.callRegion(parent, overlapping, new ReferenceContext(ref, parent), new FeatureContext(features, parent),
+                    merger, false, tlodThreshold, sqThreshold, afTolerance, false, false);
+        });
+    }
+
+    private static boolean hasConcreteDeletion(final VariantContext vc) {
+        return vc.getAlternateAlleles().stream().anyMatch(alt -> alt.isCalled() && !alt.isSymbolic()
+                && !GATKVCFConstants.isSpanningDeletion(alt) && GATKVariantContextUtils.isDeletion(vc.getReference(), alt));
     }
 
     @Override
