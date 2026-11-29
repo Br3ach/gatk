@@ -25,6 +25,7 @@ import org.broadinstitute.barclay.argparser.CommandLineException;
 import org.broadinstitute.hellbender.CommandLineProgramTest;
 import org.broadinstitute.hellbender.cmdline.StandardArgumentDefinitions;
 import org.broadinstitute.hellbender.cmdline.argumentcollections.DbsnpArgumentCollection;
+import org.broadinstitute.hellbender.cmdline.argumentcollections.IntervalArgumentCollection;
 import org.broadinstitute.hellbender.engine.FeatureContext;
 import org.broadinstitute.hellbender.engine.ReferenceContext;
 import org.broadinstitute.hellbender.engine.ReferenceFileSource;
@@ -2780,6 +2781,179 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
             assertEmittedDeletionParent(calls);
         }
         assertSpanningDeletionChild(calls, "fabricated", 65, List.of("*", "G"));
+    }
+
+    @DataProvider
+    public Object[][] narrowIntervalParentCalls() {
+        return new Object[][]{
+                {"0/1:44,44,0:88:70:70,0,80,200,200,200", true},
+                {"0/0:88,0,0:88:70:0,70,80,200,200,200", false},
+                {"./.:0,0,0:88:.:.", false},
+                {"0/1:44,44,0:88:1:1,0,1,200,200,200", false}
+        };
+    }
+
+    @Test(dataProvider = "narrowIntervalParentCalls")
+    public void testForcedNarrowIntervalUsesOnlyAcceptedParent(final String parent, final boolean accepted) throws IOException {
+        final String fixture = Files.readString(getTestFile("forced-spanning-deletion.g.vcf").toPath());
+        final File input = writeRegressionGvcf(fixture.replace("0/1:44,44,0:88:70:70,0,80,200,200,200", parent));
+        final List<VariantContext> calls = genotypeNarrowSpanningDeletion(input, "fabricated:65-65");
+        Assert.assertEquals(calls.stream().map(VariantContext::getStart).toList(), List.of(65));
+        if (accepted) {
+            assertSpanningDeletionChild(calls, "fabricated", 65, List.of("*", "G"));
+            Assert.assertEquals(calls.get(0).getGenotype(0).getGQ(), 80);
+        } else {
+            assertUnresolvedSpanningDeletion(calls, "fabricated", 65, true);
+        }
+        Assert.assertEquals(calls.get(0).getGenotype(0).getDP(), 40);
+    }
+
+    @DataProvider
+    public Object[][] skippedParentExclusionCases() {
+        return new Object[][]{{false}, {true}};
+    }
+
+    @Test(dataProvider = "skippedParentExclusionCases")
+    public void testForcedNarrowIntervalSkipsExcludedParent(final boolean padExclusionFile) throws IOException {
+        final File input = writeRegressionGvcf(Files.readString(getTestFile("forced-spanning-deletion.g.vcf").toPath()));
+        final ArgumentsBuilder args = forcedNarrowSpanningDeletionArguments("fabricated:61-65");
+        if (padExclusionFile) {
+            final File excluded = createTempFile("excludedParent", ".intervals");
+            Files.writeString(excluded.toPath(), "fabricated:62-62\n");
+            args.add(IntervalArgumentCollection.EXCLUDE_INTERVALS_LONG_NAME, excluded)
+                    .add(IntervalArgumentCollection.INTERVAL_EXCLUSION_PADDING_LONG_NAME, 1);
+        } else {
+            args.add(IntervalArgumentCollection.EXCLUDE_INTERVALS_LONG_NAME, "fabricated:61-64");
+        }
+        final List<VariantContext> calls = runIndexedSpanningDeletion(input, args, "fabricated");
+        Assert.assertEquals(calls.stream().map(VariantContext::getStart).toList(), List.of(65));
+        assertUnresolvedSpanningDeletion(calls, "fabricated", 65, true);
+        Assert.assertEquals(calls.get(0).getGenotype(0).getPloidy(), 2);
+    }
+
+    @Test
+    public void testForcedNarrowIntervalParentCanSpanExcludedInteriorBases() throws IOException {
+        final File input = writeRegressionGvcf(Files.readString(getTestFile("forced-spanning-deletion.g.vcf").toPath()));
+        final String exclusion = "fabricated:62-64";
+        final List<VariantContext> ordinary = runIndexedSpanningDeletion(input,
+                new ArgumentsBuilder().addReference(forcedSpanningDeletionReference("fabricated"))
+                        .addInterval("fabricated:61-65").add(IntervalArgumentCollection.EXCLUDE_INTERVALS_LONG_NAME, exclusion),
+                "fabricated");
+        assertEmittedDeletionParent(ordinary);
+        assertSpanningDeletionChild(ordinary, "fabricated", 65, List.of("*", "G"));
+        final List<VariantContext> narrow = runIndexedSpanningDeletion(input,
+                forcedNarrowSpanningDeletionArguments("fabricated:65-65")
+                        .add(IntervalArgumentCollection.EXCLUDE_INTERVALS_LONG_NAME, exclusion),
+                "fabricated");
+        Assert.assertEquals(narrow.stream().map(VariantContext::getStart).toList(), List.of(65));
+        VariantContextTestUtils.assertEqualVariants(narrow, List.of(ordinary.stream()
+                .filter(vc -> vc.getStart() == 65).findFirst().orElseThrow()));
+    }
+
+    @Test
+    public void testForcedNarrowIntervalHiddenParentDoesNotChangeDownstreamQD() throws IOException {
+        final String fixture = Files.readString(getTestFile("forced-spanning-deletion.g.vcf").toPath());
+        final String lowDepthParent = fixture.replace("DP=88\tGT:AD:DP:GQ:PL\t0/1:44,44,0:88:70:70,0,80,200,200,200",
+                "DP=1\tGT:AD:DP:GQ:PL\t0/1:0,1,0:1:70:70,0,80,200,200,200");
+        final File input = writeRegressionGvcf(lowDepthParent.stripTrailing() + "\n"
+                + "fabricated\t70\toutside_deletion\tA\tC,<NON_REF>\t.\t.\tDP=1\tGT:AD:DP:GQ:PL\t0/1:0,1,0:1:70:70,0,80,200,200,200\n");
+        Utils.resetRandomGenerator();
+        final List<VariantContext> calls = genotypeNarrowSpanningDeletion(input, "fabricated:65-70");
+        Assert.assertEquals(calls.stream().map(VariantContext::getStart).toList(), List.of(65, 70));
+        assertSpanningDeletionChild(calls, "fabricated", 65, List.of("*", "G"));
+        Assert.assertEquals(calls.get(0).getAttributeAsInt(VCFConstants.ALLELE_NUMBER_KEY, -1), 2);
+        final VariantContext snp = calls.get(1);
+        Assert.assertEquals(snp.getGenotype(0).getAlleles(), List.of(snp.getReference(), Allele.create("C")));
+        Assert.assertEquals(snp.getPhredScaledQual(), 62.64, 0.0001);
+        Assert.assertEquals(snp.getAttributeAsInt(VCFConstants.DEPTH_KEY, -1), 1);
+        Assert.assertEquals(snp.getGenotype(0).getDP(), 1);
+        Assert.assertEquals(snp.getAttributeAsDouble(GATKVCFConstants.QUAL_BY_DEPTH_KEY, -1), 25.36, 0.0001);
+    }
+
+    @Test
+    public void testForcedNarrowIntervalExclusionPreservesOtherParent() throws IOException {
+        final String secondParent = "fabricated\t62\tparent2\tAAGTCC\tA,<NON_REF>\t.\t.\tDP=128\t"
+                + "GT:AD:DP:GQ:PL\t0/0:40,0,0:40:70:0,100,180,200,200,200\t"
+                + "0/1:44,44,0:88:70:70,0,80,200,200,200\n";
+        final String fixture = crossSampleDeletionFixture()
+                .replace("fabricated\t65\tchild", secondParent + "fabricated\t65\tchild")
+                .replace("0/1:20,20,0,0:40:70:90,0,90,120,120,120,200,200,200,200",
+                        "1/2:0,20,20,0:40:70:100,80,80,80,0,80,200,200,200,200");
+        final File input = writeRegressionGvcf(fixture);
+        final List<VariantContext> calls = runIndexedSpanningDeletion(input,
+                forcedNarrowSpanningDeletionArguments("fabricated:65-65")
+                        .add(IntervalArgumentCollection.EXCLUDE_INTERVALS_LONG_NAME, "fabricated:61-61"),
+                "fabricated");
+        Assert.assertEquals(calls.stream().map(VariantContext::getStart).toList(), List.of(65));
+        final VariantContext child = calls.get(0);
+        Assert.assertEquals(child.getGenotype("synthetic").getAlleles(), List.of(Allele.NO_CALL, Allele.NO_CALL));
+        Assert.assertFalse(child.getGenotype("synthetic").hasPL());
+        Assert.assertEquals(new HashSet<>(child.getGenotype("spanning").getAlleles()), Set.of(Allele.create("G"), Allele.SPAN_DEL));
+        Assert.assertEquals(child.getAttributeAsInt(VCFConstants.ALLELE_NUMBER_KEY, -1), 2);
+        Assert.assertEquals(child.getAttributeAsIntList(VCFConstants.ALLELE_COUNT_KEY, -1), List.of(1, 1));
+    }
+
+    @Test
+    public void testForcedNarrowIntervalParentSupportIsSampleSpecific() throws IOException {
+        final String starCall = "1/2:0,20,20,0:40:70:100,80,80,80,0,80,200,200,200,200";
+        final File input = writeRegressionGvcf(crossSampleDeletionFixture().replace(
+                "0/1:20,20,0,0:40:70:90,0,90,120,120,120,200,200,200,200", starCall));
+        final List<VariantContext> calls = genotypeNarrowSpanningDeletion(input, "fabricated:65-65");
+        Assert.assertEquals(calls.stream().map(VariantContext::getStart).toList(), List.of(65));
+        final VariantContext child = calls.get(0);
+        Assert.assertEquals(new HashSet<>(child.getGenotype("synthetic").getAlleles()), Set.of(Allele.create("G"), Allele.SPAN_DEL));
+        Assert.assertTrue(child.getGenotype("spanning").isNoCall());
+        Assert.assertFalse(child.getGenotype("spanning").hasPL());
+        Assert.assertEquals(child.getAttributeAsInt(VCFConstants.ALLELE_NUMBER_KEY, -1), 2);
+        Assert.assertEquals(child.getAttributeAsIntList(VCFConstants.ALLELE_COUNT_KEY, -1), List.of(1, 1));
+        Assert.assertEquals(child.getAttributeAsInt(VCFConstants.DEPTH_KEY, -1), 80);
+    }
+
+    @Test
+    public void testForcedNarrowIntervalGenotypesChainedDeletionParentsInOrder() throws IOException {
+        final String grandparent = "fabricated\t59\tgrandparent\tAAG\tA,<NON_REF>\t.\t.\tDP=88\t"
+                + "GT:AD:DP:GQ:PL\t0/1:44,44,0:88:70:70,0,80,200,200,200\n";
+        final String fixture = Files.readString(getTestFile("forced-spanning-deletion.g.vcf").toPath())
+                .replace("fabricated\t61\tparent\tGAAGTCC\tG,<NON_REF>", grandparent + "fabricated\t61\tparent\tGAAGTCC\tG,*,<NON_REF>")
+                .replace("DP=88\tGT:AD:DP:GQ:PL\t0/1:44,44,0:88:70:70,0,80,200,200,200\nfabricated\t65",
+                        "DP=88\tGT:AD:DP:GQ:PL\t1/2:0,44,44,0:88:80:100,80,80,80,0,80,200,200,200,200\nfabricated\t65");
+        final File input = writeRegressionGvcf(fixture);
+        final List<VariantContext> wide = genotypeNarrowSpanningDeletion(input, "fabricated:59-65");
+        final List<VariantContext> narrow = genotypeNarrowSpanningDeletion(input, "fabricated:65-65");
+        assertSpanningDeletionChild(wide, "fabricated", 61, List.of("*", "G"));
+        assertSpanningDeletionChild(wide, "fabricated", 65, List.of("*", "G"));
+        Assert.assertEquals(narrow.stream().map(VariantContext::getStart).toList(), List.of(65));
+        VariantContextTestUtils.assertEqualVariants(narrow, List.of(wide.stream().filter(vc -> vc.getStart() == 65).findFirst().orElseThrow()));
+        final List<VariantContext> excludedAncestor = runIndexedSpanningDeletion(input,
+                forcedNarrowSpanningDeletionArguments("fabricated:65-65")
+                        .add(IntervalArgumentCollection.EXCLUDE_INTERVALS_LONG_NAME, "fabricated:59-59"),
+                "fabricated");
+        Assert.assertEquals(excludedAncestor.stream().map(VariantContext::getStart).toList(), List.of(65));
+        assertUnresolvedSpanningDeletion(excludedAncestor, "fabricated", 65, true);
+    }
+
+    @Test
+    public void testForcedNarrowIntervalLookbackAcrossTraversalGaps() throws IOException {
+        final File input = writeRegressionGvcf(Files.readString(getTestFile("forced-spanning-deletion.g.vcf").toPath()));
+        final List<VariantContext> skipped = genotypeNarrowSpanningDeletion(input, "fabricated:40-40", "fabricated:65-65");
+        final List<VariantContext> visited = genotypeNarrowSpanningDeletion(input, "fabricated:61-61", "fabricated:65-65");
+        Assert.assertEquals(skipped.stream().map(VariantContext::getStart).toList(), List.of(65));
+        Assert.assertEquals(visited.stream().map(VariantContext::getStart).toList(), List.of(61, 65));
+        assertSpanningDeletionChild(skipped, "fabricated", 65, List.of("*", "G"));
+        VariantContextTestUtils.assertEqualVariants(skipped, List.of(visited.get(1)));
+    }
+
+    private List<VariantContext> genotypeNarrowSpanningDeletion(final File input, final String... intervals) throws IOException {
+        return runIndexedSpanningDeletion(input, forcedNarrowSpanningDeletionArguments(intervals), "fabricated");
+    }
+
+    private ArgumentsBuilder forcedNarrowSpanningDeletionArguments(final String... intervals) throws IOException {
+        final ArgumentsBuilder args = new ArgumentsBuilder().addReference(forcedSpanningDeletionReference("fabricated"))
+                .add(GenotypeGVCFs.FORCE_OUTPUT_INTERVALS_NAME, "fabricated:65-65");
+        for (final String interval : intervals) {
+            args.addInterval(interval);
+        }
+        return args;
     }
 
     private List<VariantContext> genotypeForcedSpanningDeletion(final String forcedInterval, final String childContig,

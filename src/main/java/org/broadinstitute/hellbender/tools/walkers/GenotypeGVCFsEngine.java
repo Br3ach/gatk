@@ -126,6 +126,15 @@ public class GenotypeGVCFsEngine
                                      ReferenceConfidenceVariantContextMerger merger, boolean somaticInput, double tlodThreshold,
                                      double sqThreshold, double afTolerance, final boolean outputNonVariants) //do work for apply
     {
+        return callRegion(loc, variants, ref, features, merger, somaticInput, tlodThreshold, sqThreshold, afTolerance,
+                outputNonVariants, true);
+    }
+
+    // Hidden deletion parents use the same germline call but have no output annotations to calculate.
+    VariantContext callRegion(Locatable loc, List<VariantContext> variants, ReferenceContext ref, FeatureContext features,
+                              ReferenceConfidenceVariantContextMerger merger, boolean somaticInput, double tlodThreshold,
+                              double sqThreshold, double afTolerance, final boolean outputNonVariants, final boolean annotateOutput)
+    {
         final List<VariantContext> variantsToProcess = getVariantSubsetToProcess(loc, variants);
 
         if (dragStrParams == null || genotypeArgs.dontUseDragstrPriors) {
@@ -140,7 +149,8 @@ public class GenotypeGVCFsEngine
                 : selected.stream().filter(record -> record.getStart() == loc.getStart()).limit(2).toList();
         final VariantContext mergedVC = merger.merge(selected, loc, ref.getBase(), true, false);
         final VariantContext regenotypedVC = somaticInput ? regenotypeSomaticVC(mergedVC, ref, features, outputNonVariants, tlodThreshold, sqThreshold, afTolerance) :
-                regenotypeVC(mergedVC, ref, features, outputNonVariants, exactStarts.size() == 1 ? exactStarts.get(0) : null);
+                regenotypeVC(mergedVC, ref, features, outputNonVariants, exactStarts.size() == 1 ? exactStarts.get(0) : null,
+                        annotateOutput);
 
         if (!somaticInput && regenotypedVC != null) {
             genotypingEngine.recordSampleDeletions(regenotypedVC);
@@ -154,7 +164,7 @@ public class GenotypeGVCFsEngine
      * @return a new VariantContext or null if the site turned monomorphic and we don't want such sites
      */
     private VariantContext regenotypeVC(final VariantContext originalVC, final ReferenceContext ref, final FeatureContext features,
-                                       final boolean includeNonVariants, final VariantContext phaseSource) {
+                                       final boolean includeNonVariants, final VariantContext phaseSource, final boolean annotateOutput) {
         Utils.nonNull(originalVC);
 
         final VariantContext result;
@@ -178,7 +188,8 @@ public class GenotypeGVCFsEngine
                 final VariantContext withGenotypingAnnotations =
                         addGenotypingAnnotations(originalVC, phased, genotyped.prunedDiploidLikelihoods(),
                                 genotyped.prunedGenotypeEvidence());
-                final VariantContext withAnnotations = annotationEngine.finalizeAnnotations(withGenotypingAnnotations, originalVC);
+                final VariantContext withAnnotations = annotateOutput
+                        ? annotationEngine.finalizeAnnotations(withGenotypingAnnotations, originalVC) : withGenotypingAnnotations;
                 final int[] relevantIndices = regenotypedVC.getAlleles().stream().mapToInt(a -> originalVC.getAlleles().indexOf(a)).toArray();
                 final VariantContext trimmed = GATKVariantContextUtils.reverseTrimAlleles(withAnnotations);
                 final GenotypesContext updatedGTs = subsetAlleleSpecificFormatFields(outputHeader, trimmed.getGenotypes(), relevantIndices);
@@ -202,7 +213,9 @@ public class GenotypeGVCFsEngine
             final VariantContextBuilder vcBuilder = new VariantContextBuilder(result);
             //don't count sites with no depth and no confidence towards things like AN and InbreedingCoeff
             vcBuilder.genotypes(assignNoCallsAnnotationExcludedGenotypes(result.getGenotypes()));
-            VariantContext annotated = annotationEngine.annotateContext(vcBuilder.make(), features, ref, null, a -> true);
+            final VariantContext call = vcBuilder.make();
+            final VariantContext annotated = annotateOutput
+                    ? annotationEngine.annotateContext(call, features, ref, null, a -> true) : call;
             return new VariantContextBuilder(annotated).genotypes(cleanupGenotypeAnnotations(annotated, false, keepSB)).make();
         } else if (includeNonVariants) {
             // For monomorphic sites we need to make sure e.g. the hom ref genotypes are created and only then are passed to the annotation engine.
