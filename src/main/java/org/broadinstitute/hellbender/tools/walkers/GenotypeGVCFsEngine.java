@@ -213,14 +213,15 @@ public class GenotypeGVCFsEngine
             final VariantContextBuilder vcBuilder = new VariantContextBuilder(result);
             //don't count sites with no depth and no confidence towards things like AN and InbreedingCoeff
             vcBuilder.genotypes(assignNoCallsAnnotationExcludedGenotypes(result.getGenotypes()));
-            final VariantContext call = vcBuilder.make();
+            final VariantContext call = removeStaleGqSummaries(originalVC, vcBuilder.make());
             final VariantContext annotated = annotateOutput
                     ? annotationEngine.annotateContext(call, features, ref, null, a -> true) : call;
             return new VariantContextBuilder(annotated).genotypes(cleanupGenotypeAnnotations(annotated, false, keepSB)).make();
         } else if (includeNonVariants) {
             // For monomorphic sites we need to make sure e.g. the hom ref genotypes are created and only then are passed to the annotation engine.
-            VariantContext preannotated = new VariantContextBuilder(result)
+            final VariantContext cleaned = new VariantContextBuilder(result)
                     .genotypes(cleanupGenotypeAnnotations(result, true, false, preserveForcedCalls)).make();
+            final VariantContext preannotated = removeStaleGqSummaries(originalVC, cleaned);
             final boolean annotatePreservedCounts = preserveForcedCalls && !result.isVariant()
                     && annotationEngine.getInfoAnnotations().stream().anyMatch(ChromosomeCounts.class::isInstance);
             final VariantContext annotated = annotationEngine.annotateContext(preannotated, features, ref, null,
@@ -332,6 +333,25 @@ public class GenotypeGVCFsEngine
         return remapped.stream().map(a -> Integer.toString(call.getAlleleIndex(a))).collect(Collectors.joining("|"));
     }
 
+    private static VariantContext removeStaleGqSummaries(final VariantContext original, final VariantContext updated) {
+        final String mean = GATKVCFConstants.GQ_MEAN_KEY;
+        final String deviation = GATKVCFConstants.GQ_STDEV_KEY;
+        if (!updated.hasAttribute(mean) && !updated.hasAttribute(deviation)) {
+            return updated;
+        }
+        final long count = updated.getGenotypes().stream().filter(Genotype::hasGQ).count();
+        // Compare sample values as well as the count to detect changes with the same number of GQs.
+        if (count == 0 || count != original.getGenotypes().stream().filter(Genotype::hasGQ).count()
+                || original.getGenotypes().stream().filter(Genotype::hasGQ).anyMatch(genotype -> {
+                    final Genotype updatedGenotype = updated.getGenotype(genotype.getSampleName());
+                    return updatedGenotype == null || updatedGenotype.getGQ() != genotype.getGQ();
+                })) {
+            return new VariantContextBuilder(updated).rmAttributes(List.of(mean, deviation)).make();
+        }
+        return count == 1 && updated.hasAttribute(deviation)
+                ? new VariantContextBuilder(updated).rmAttribute(deviation).make() : updated;
+    }
+
     private static boolean annotationShouldBeSkippedForHomRefSites(VariantAnnotation annotation) {
         return annotation instanceof RankSumTest || annotation instanceof RMSMappingQuality || annotation instanceof AS_RMSMappingQuality;
     }
@@ -378,15 +398,6 @@ public class GenotypeGVCFsEngine
         }
         if (prunedGenotypeEvidence || !newVC.hasLog10PError()) {
             attrs.remove(GATKVCFConstants.RAW_GENOTYPE_COUNT_KEY);
-        }
-        // GenotypeSummaries may abstain after a contributing GQ is removed or changed.
-        if ((attrs.containsKey(GATKVCFConstants.GQ_MEAN_KEY) || attrs.containsKey(GATKVCFConstants.GQ_STDEV_KEY))
-                && originalVC.getGenotypes().stream().filter(Genotype::hasGQ).anyMatch(original -> {
-                    final Genotype updated = newVC.getGenotype(original.getSampleName());
-                    return updated == null || updated.getGQ() != original.getGQ();
-                })) {
-            attrs.remove(GATKVCFConstants.GQ_MEAN_KEY);
-            attrs.remove(GATKVCFConstants.GQ_STDEV_KEY);
         }
         for (final String key : List.of(GATKVCFConstants.MLE_ALLELE_COUNT_KEY, GATKVCFConstants.MLE_ALLELE_FREQUENCY_KEY)) {
             attrs.remove(key);
