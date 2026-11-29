@@ -203,7 +203,8 @@ public final class MultiVariantDataSource implements GATKDataSource<VariantConte
             final VariantContextComparator varComparator = new VariantContextComparator(getSequenceDictionary());
             currentIterator = new MergingIterator<>(varComparator, iterators);
         } else {
-            currentIterator = getCloseableIteratorWrapper(iteratorFromSource.apply(featureDataSources.get(0)), null);
+            final FeatureDataSource<VariantContext> ds = featureDataSources.get(0);
+            currentIterator = getCloseableIteratorWrapper(iteratorFromSource.apply(ds), ds.getName());
         }
         return currentIterator;
     }
@@ -387,7 +388,7 @@ public final class MultiVariantDataSource implements GATKDataSource<VariantConte
     }
 
     /**
-     * Wrap the sourceIterator in a CloseableIterator to make it usable as a MergingIterator source.
+     * Adapt to MergingIterator and retain the input name even for codecs that do not set it.
      */
     private CloseableIterator<VariantContext> getCloseableIteratorWrapper(final Iterator<VariantContext> sourceIterator,
                                                                            final String sourceName) {

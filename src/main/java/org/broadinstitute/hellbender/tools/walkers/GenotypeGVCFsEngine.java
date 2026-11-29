@@ -158,6 +158,136 @@ public class GenotypeGVCFsEngine
         return regenotypedVC;
     }
 
+    private static final String INDEXED_PHASE_DESCRIPTION = "Allele-indexed physical phase";
+
+    private static String physicalPhaseDescription(final VCFHeader header) {
+        final VCFFormatHeaderLine format = header.getFormatHeaderLine(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY);
+        return format != null && format.getType() == VCFHeaderLineType.String
+                && format.isFixedCount() && format.getCount() == 1 ? format.getDescription() : "";
+    }
+
+    static boolean hasIndexedPhaseFormat(final VCFHeader header) {
+        return INDEXED_PHASE_DESCRIPTION.equals(physicalPhaseDescription(header));
+    }
+
+    private static String mapPhysicalPhase(final VariantContext source, final List<Allele> sourceAlleles,
+                                           final Genotype before, final VariantContext result,
+                                           final List<Allele> outputAlleles, final Genotype after,
+                                           final List<Allele> concreteSourceAlts, final boolean hasLegacyFormat,
+                                           final boolean hasIndexedFormat, final String pgt) {
+        if (!after.isCalled() || after.isHomRef() || before.getPloidy() != after.getPloidy()
+                || after.getAlleles().contains(Allele.NO_CALL) || after.getAlleles().contains(Allele.NON_REF_ALLELE)
+                || before.getAlleles().contains(Allele.NON_REF_ALLELE)) {
+            return null;
+        }
+
+        final List<Allele> outputCall = after.getAlleles().stream()
+                .map(a -> outputAlleles.get(result.getAlleleIndex(a))).collect(Collectors.toList());
+        final List<Allele> sourceCall = before.getAlleles().stream()
+                .map(a -> a.isNoCall() ? a : sourceAlleles.get(source.getAlleleIndex(a))).collect(Collectors.toList());
+        if (!matchesKnownAlleles(outputCall, sourceCall, before.isPhased() && after.isPhased())) {
+            return null;
+        }
+
+        // CombineGVCFs can keep phase tags after removing GT and changing the ALT list.
+        // With multiple concrete ALTs or a spanning deletion, a no-call cannot establish the tagged allele.
+        if (before.isNoCall() && (concreteSourceAlts.size() > 1 || sourceAlleles.contains(Allele.SPAN_DEL)
+                || sourceAlleles.contains(GATKVCFConstants.SPANNING_DELETION_SYMBOLIC_ALLELE_DEPRECATED))) {
+            return null;
+        }
+
+        final boolean legacyTag = !hasIndexedFormat && before.getPloidy() == 2 && isBinaryHetPgt(pgt);
+        final List<List<Allele>> legacyCalls = new ArrayList<>(2);
+        if (legacyTag) {
+            final List<Allele> calledAlts = concreteSourceAlts.stream().filter(sourceCall::contains).collect(Collectors.toList());
+            if (calledAlts.isEmpty() && sourceCall.contains(Allele.NO_CALL) && concreteSourceAlts.size() > 1) {
+                // A merge can retain the binary legacy tag after losing the sample's original ALT.
+                // The regenerated genotype cannot recover that identity.
+                return null;
+            }
+            final List<Allele> possibleAlts = calledAlts.isEmpty() ? concreteSourceAlts : calledAlts;
+            if (possibleAlts.size() == 1) {
+                final Allele alt = possibleAlts.get(0);
+                // HaplotypeCaller can attach group orientation to a homozygous-ALT call. If
+                // GT was omitted, only an ALT identified in the source can support that reading.
+                final List<Allele> homAlt = List.of(alt, alt);
+                if (hasLegacyFormat && matchesKnownAlleles(homAlt, sourceCall, before.isPhased())) {
+                    legacyCalls.add(homAlt);
+                }
+                for (final Allele partner : sourceAlleles) {
+                    if (partner.isReference() || partner.equals(Allele.SPAN_DEL)) {
+                        final List<Allele> ordered = pgt.equals("1|0") ? List.of(alt, partner) : List.of(partner, alt);
+                        if (matchesKnownAlleles(ordered, sourceCall, before.isPhased())) {
+                            legacyCalls.add(ordered);
+                        }
+                    }
+                }
+            }
+        }
+
+        final String legacyOutput = legacyCalls.stream().anyMatch(call -> matchesKnownAlleles(call, outputCall, after.isPhased()))
+                ? pgt : null;
+        if (legacyTag && hasLegacyFormat) {
+            return legacyOutput;
+        }
+
+        final List<Allele> indexedPhase = parseIndexedPhase(pgt, sourceAlleles, before.getPloidy());
+        if (indexedPhase == null) {
+            return null;
+        }
+        if (indexedPhase.stream().anyMatch(a -> !a.isCalled() || a.equals(Allele.NON_REF_ALLELE))
+                || !matchesKnownAlleles(indexedPhase, sourceCall, before.isPhased())) {
+            return legacyOutput;
+        }
+        final String indexedOutput = matchesKnownAlleles(indexedPhase, outputCall, after.isPhased())
+                ? indexedPhase.stream().map(a -> String.valueOf(outputAlleles.indexOf(a))).collect(Collectors.joining("|")) : null;
+
+        // The writer retains the input PGT declaration. Under the legacy declaration a binary
+        // heterozygous tag refers to a site-specific ALT, so ALT 1 must carry that same meaning.
+        if (hasLegacyFormat && isBinaryHetPgt(indexedOutput) && !isConcreteAlt(outputAlleles.get(1))) {
+            return null;
+        }
+
+        // Without an encoding declaration, require both source-supported readings to agree.
+        return legacyCalls.isEmpty() || Objects.equals(legacyOutput, indexedOutput) ? indexedOutput : null;
+    }
+
+    static List<Allele> parseIndexedPhase(final String pgt, final List<Allele> alleles, final int ploidy) {
+        final String[] tokens = pgt.split("\\|", -1);
+        if (tokens.length != ploidy) {
+            return null;
+        }
+        final List<Allele> phase = new ArrayList<>(tokens.length);
+        try {
+            for (final String token : tokens) {
+                phase.add(alleles.get(Integer.parseInt(token)));
+            }
+        } catch (final NumberFormatException | IndexOutOfBoundsException e) {
+            return null;
+        }
+        return phase;
+    }
+
+    private static boolean isBinaryHetPgt(final String pgt) {
+        return "0|1".equals(pgt) || "1|0".equals(pgt);
+    }
+
+    private static boolean isConcreteAlt(final Allele allele) {
+        return allele.isNonReference() && !allele.isSymbolic() && !allele.equals(Allele.SPAN_DEL);
+    }
+
+    static boolean matchesKnownAlleles(final List<Allele> mapped, final List<Allele> call, final boolean phased) {
+        if (phased) {
+            for (int i = 0; i < call.size(); i++) {
+                if (call.get(i).isCalled() && !call.get(i).equals(mapped.get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return call.stream().filter(Allele::isCalled).allMatch(a ->
+                Collections.frequency(call, a) <= Collections.frequency(mapped, a));
+    }
 
     /**
      * Re-genotype (and re-annotate) a combined genomic VC
@@ -237,51 +367,67 @@ public class GenotypeGVCFsEngine
         }
     }
 
-    private static VariantContext restorePhase(final VariantContext call, final VariantContext source, final Allele mergedReference) {
+    private VariantContext restorePhase(final VariantContext call, final VariantContext source, final Allele mergedReference) {
         if (call.getGenotypes().stream().noneMatch(GenotypeGVCFsEngine::hasPhysicalPhase)
                 && (source == null || source.getGenotypes().stream().noneMatch(GenotypeGVCFsEngine::hasPhysicalPhase))) {
             return call;
         }
-        final List<Allele> mapped = source == null ? Collections.emptyList()
+        final String pgtKey = GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY;
+        final String pidKey = GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY;
+        final String psKey = VCFConstants.PHASE_SET_KEY;
+        final String description = physicalPhaseDescription(inputVCFHeader);
+        final boolean indexed = INDEXED_PHASE_DESCRIPTION.equals(description);
+        final boolean legacy = GATKVCFHeaderLines.getFormatLine(pgtKey).getDescription().equals(description)
+                || "Physical phasing haplotype information, describing how the alternate alleles are phased in relation to one another".equals(description);
+        final List<Allele> sourceAlleles = source == null ? List.of()
                 : ReferenceConfidenceVariantContextMerger.remapAlleles(source, mergedReference);
+        final List<Allele> outputAlleles = ReferenceConfidenceVariantContextMerger.remapAlleles(call, mergedReference);
+        final List<Allele> concreteAlts = sourceAlleles.stream().filter(GenotypeGVCFsEngine::isConcreteAlt).toList();
         final GenotypesContext genotypes = GenotypesContext.create(call.getNSamples());
-        for (final Genotype genotype : call.getGenotypes()) {
-            final Genotype input = source == null ? null : source.getGenotype(genotype.getSampleName());
-            if (!hasPhysicalPhase(genotype) && (input == null || !hasPhysicalPhase(input))) {
-                genotypes.add(genotype);
+        for (final Genotype after : call.getGenotypes()) {
+            final Genotype before = source == null ? null : source.getGenotype(after.getSampleName());
+            if (!hasPhysicalPhase(after) && (before == null || !hasPhysicalPhase(before))) {
+                genotypes.add(after);
                 continue;
             }
-            final Map<String, Object> attrs = new HashMap<>(genotype.getExtendedAttributes());
-            attrs.remove(VCFConstants.PHASE_SET_KEY);
-            attrs.remove(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY);
-            attrs.remove(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY);
-            final GenotypeBuilder builder = new GenotypeBuilder(genotype).phased(false);
-            if (input != null && genotype.isCalled() && !genotype.isMixed() && !input.isMixed()
-                    && input.getPloidy() == genotype.getPloidy()) {
-                final List<Allele> ordered = input.isNoCall() ? List.of() : input.getAlleles().stream()
-                        .map(allele -> mapped.get(source.getAlleleIndex(allele))).toList();
-                if (input.isNoCall() || GenotypeUtils.sameAlleleCopies(ordered, genotype.getAlleles())) {
-                    final Object ps = input.getExtendedAttribute(VCFConstants.PHASE_SET_KEY);
-                    final boolean explicitPS = ps != null && !ps.toString().equals(VCFConstants.MISSING_VALUE_v4);
-                    final Object pid = input.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY);
-                    final String pgt = pid == null || pid.toString().equals(VCFConstants.MISSING_VALUE_v4) ? null
-                            : physicalPhase(call, source, input, mapped, genotype);
-                    if (input.isPhased() && !input.isNoCall()) {
-                        builder.alleles(ordered).phased(true);
-                        if (explicitPS) {
-                            attrs.put(VCFConstants.PHASE_SET_KEY, ps);
-                        }
+            final Map<String, Object> attrs = new HashMap<>(after.getExtendedAttributes());
+            attrs.remove(psKey);
+            attrs.remove(pgtKey);
+            attrs.remove(pidKey);
+            final GenotypeBuilder builder = new GenotypeBuilder(after).phased(false);
+            if (before != null && after.isCalled() && !after.isMixed() && before.getPloidy() == after.getPloidy()) {
+                final List<Allele> ordered = before.getAlleles().stream()
+                        .map(a -> a.isNoCall() ? a : sourceAlleles.get(source.getAlleleIndex(a))).toList();
+                final List<Allele> written = after.getAlleles().stream()
+                        .map(a -> outputAlleles.get(call.getAlleleIndex(a))).toList();
+                final Object ps = before.getExtendedAttribute(psKey);
+                final boolean explicitPS = ps != null && !ps.toString().equals(VCFConstants.MISSING_VALUE_v4);
+                if (before.isPhased() && !ordered.contains(Allele.NO_CALL) && !ordered.contains(Allele.NON_REF_ALLELE)
+                        && GenotypeUtils.sameAlleleCopies(ordered, written)) {
+                    builder.alleles(ordered.stream().map(a -> call.getAlleles().get(outputAlleles.indexOf(a))).toList()).phased(true);
+                    if (explicitPS) {
+                        attrs.put(psKey, ps);
                     }
-                    if (pgt != null) {
-                        attrs.put(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY, pgt);
-                        attrs.put(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY, pid);
-                        // A combined gVCF can preserve phase tags while replacing its GT with a placeholder.
-                        if (input.isNoCall() && explicitPS) {
-                            if (input.isPhased()) {
-                                builder.alleles(GenotypeUtils.decodeLegacyPhysicalPhase(pgt, call.getAlleles(),
-                                        genotype.getAlleles(), false)).phased(true);
+                }
+                final Object sourcePgt = before.getExtendedAttribute(pgtKey);
+                final String pgt = sourcePgt == null ? null : mapPhysicalPhase(source, sourceAlleles, before, call,
+                        outputAlleles, builder.make(), concreteAlts, legacy, indexed, sourcePgt.toString());
+                if (pgt != null) {
+                    attrs.put(pgtKey, pgt);
+                    if (before.hasExtendedAttribute(pidKey)) {
+                        attrs.put(pidKey, before.getExtendedAttribute(pidKey));
+                    }
+                    // Some merged records carry valid phase tags while their input GT is a placeholder.
+                    if (before.isNoCall() && explicitPS) {
+                        if (!before.isPhased()) {
+                            attrs.put(psKey, ps);
+                        } else {
+                            final List<Allele> decoded = indexed ? parseIndexedPhase(pgt, call.getAlleles(), after.getPloidy())
+                                    : GenotypeUtils.decodeLegacyPhysicalPhase(pgt, call.getAlleles(), after.getAlleles(), false);
+                            if (decoded != null && GenotypeUtils.sameAlleleCopies(decoded, after.getAlleles())) {
+                                builder.alleles(decoded).phased(true);
+                                attrs.put(psKey, ps);
                             }
-                            attrs.put(VCFConstants.PHASE_SET_KEY, ps);
                         }
                     }
                 }
@@ -292,47 +438,9 @@ public class GenotypeGVCFsEngine
     }
 
     private static boolean hasPhysicalPhase(final Genotype genotype) {
-        return genotype.isPhased() || genotype.hasExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY);
-    }
-
-    private static String physicalPhase(final VariantContext call, final VariantContext source, final Genotype input,
-                                        final List<Allele> mapped, final Genotype genotype) {
-        final Object pgt = input.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY);
-        if (pgt == null) {
-            return null;
-        }
-        final String encoded = pgt.toString();
-        final List<Allele> indexed = GenotypeUtils.decodePhasedAlleles(encoded, mapped, genotype.getPloidy());
-        List<Allele> remapped = input.isNoCall() ? indexed : GenotypeUtils.decodeLegacyPhysicalPhase(
-                encoded, source.getAlleles(), input.getAlleles(), input.isPhased()).stream()
-                .map(a -> mapped.get(source.getAlleleIndex(a))).toList();
-        final List<Allele> called = genotype.getAlleles();
-        if (input.isNoCall() && !GenotypeUtils.sameAlleleCopies(remapped, called)) {
-            if (indexed.stream().anyMatch(a -> a.isNonReference() && !a.isSymbolic() && !called.contains(a))) {
-                return null;
-            }
-            // Only use legacy binary phase for a placeholder if its original PLs identify the same copies.
-            final int[] pls = input.getPL();
-            final int best = pls != null && pls.length == GenotypeLikelihoods.numLikelihoods(mapped.size(), input.getPloidy())
-                    ? GenotypeUtils.uniqueBestLikelihood(pls) : -1;
-            if (best >= 0) {
-                final List<Allele> sourceCopies = GenotypesCache.get(input.getPloidy(), best).asAlleleList(source.getAlleles());
-                remapped = GenotypeUtils.decodeLegacyPhysicalPhase(encoded, source.getAlleles(), sourceCopies, false).stream()
-                        .map(a -> mapped.get(source.getAlleleIndex(a))).toList();
-            }
-        }
-        if (!GenotypeUtils.sameAlleleCopies(remapped, called)) {
-            // HaplotypeCaller historically encoded homozygous ALT phase with the binary heterozygous marker.
-            if (genotype.getPloidy() != 2 || !genotype.isHomVar() || called.get(0).isSymbolic()
-                    || !(encoded.equals("0|1") || encoded.equals("1|0")) || !indexed.contains(called.get(0))) {
-                return null;
-            }
-            remapped = called;
-        }
-        if (remapped.equals(GenotypeUtils.decodeLegacyPhysicalPhase(encoded, call.getAlleles(), called, false))) {
-            return encoded;
-        }
-        return remapped.stream().map(a -> Integer.toString(call.getAlleleIndex(a))).collect(Collectors.joining("|"));
+        return genotype.isPhased() || genotype.hasExtendedAttribute(VCFConstants.PHASE_SET_KEY)
+                || genotype.hasExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY)
+                || genotype.hasExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY);
     }
 
     private static VariantContext removeStaleGqSummaries(final VariantContext original, final VariantContext updated) {
