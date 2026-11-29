@@ -101,6 +101,7 @@ public abstract class IntervalArgumentCollection implements Serializable {
      * should be returned. Lazily initialized.
      */
     protected TraversalParameters traversalParameters = null;
+    private List<GenomeLoc> excludedIntervals;
 
     /**
      * Get the intervals specified on the command line.
@@ -177,14 +178,20 @@ public abstract class IntervalArgumentCollection implements Serializable {
         }
 
         if ( traversalParameters == null ) {
-            traversalParameters = parseIntervals(new GenomeLocParser(sequenceDict), intervalMergingRule, intervalSetRule, excludeIntervalStrings);
+            traversalParameters = parseIntervals(new GenomeLocParser(sequenceDict), intervalMergingRule, intervalSetRule);
         }
 
         return traversalParameters;
     }
 
+    /** Returns the immutable padded exclusions from the traversal parse, before subtraction from the inclusions. */
+    public List<GenomeLoc> getExcludedIntervals() {
+        Utils.validate(excludedIntervals != null, "Traversal intervals must be parsed before obtaining exclusions");
+        return excludedIntervals;
+    }
+
     private TraversalParameters parseIntervals(final GenomeLocParser genomeLocParser, final IntervalMergingRule intervalMergingRule,
-                                               final IntervalSetRule intervalSetRule, final List<String> excludeIntervalStrings) {
+                                               final IntervalSetRule intervalSetRule) {
         // return if no interval arguments at all
         if (!intervalsSpecified()) {
             throw new GATKException("Cannot call parseIntervals() without specifying either intervals to include or exclude.");
@@ -203,7 +210,8 @@ public abstract class IntervalArgumentCollection implements Serializable {
             }
         }
 
-        final GenomeLocSortedSet excludeSortedSet = IntervalUtils.loadIntervals(excludeIntervalStrings, IntervalSetRule.UNION, intervalMergingRule, intervalExclusionPadding, genomeLocParser);
+        final GenomeLocSortedSet excludeSortedSet = IntervalUtils.loadIntervals(excludeIntervalStrings, IntervalSetRule.UNION,
+                intervalMergingRule, intervalExclusionPadding, genomeLocParser);
         if (excludeSortedSet.contains(GenomeLoc.UNMAPPED)) {
             throw new UserException("-XL unmapped is not currently supported");
         }
@@ -237,7 +245,9 @@ public abstract class IntervalArgumentCollection implements Serializable {
             intervals.remove(GenomeLoc.UNMAPPED);
         }
 
-        return new TraversalParameters(IntervalUtils.convertGenomeLocsToSimpleIntervals(intervals.toList()), traverseUnmapped);
+        final TraversalParameters parsed = new TraversalParameters(IntervalUtils.convertGenomeLocsToSimpleIntervals(intervals.toList()), traverseUnmapped);
+        excludedIntervals = List.copyOf(excludeSortedSet.toList());
+        return parsed;
     }
 
 
