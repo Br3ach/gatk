@@ -1,0 +1,20 @@
+##fileformat=VCFv4.2
+##contig=<ID=fabricated,length=120>
+##ALT=<ID=NON_REF,Description="Any possible alternate allele">
+##INFO=<ID=DP,Number=1,Type=Integer,Description="Site depth">
+##INFO=<ID=END,Number=1,Type=Integer,Description="Block end">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allele depths">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Sample depth">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">
+##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Genotype likelihoods">
+##FORMAT=<ID=PS,Number=1,Type=Integer,Description="PS">
+##FORMAT=<ID=PID,Number=1,Type=String,Description="PID">
+##FORMAT=<ID=PGT,Number=1,Type=String,Description="Physical phasing haplotype information, describing how the alternate alleles are phased in relation to one another; will always be heterozygous and is not intended to describe called alleles">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	A	B
+fabricated	61	parent	GAAGTCC	G,<NON_REF>	.	.	DP=128	GT:AD:DP:GQ:PL:PS:PID:PGT	1|1:0,88,0:88:80:90,80,0,200,200,200:61:group61:1|1	0/0:40,0,0:40:90:0,90,90,200,200,200:.:.:.
+fabricated	65	child	T	*,G,<NON_REF>	.	.	DP=70	GT:AD:DP:GQ:PL:PS:PID:PGT	1|1:0,30,0,0:30:90:90,90,0,90,90,90,200,200,200,200:61:group61:1|1	0|2:20,0,20,0:40:90:90,90,90,0,90,90,200,200,200,200:61:legacyB:0|1
+fabricated	66	second-alt-order	C	G,*,<NON_REF>	.	.	DP=70	GT:AD:DP:GQ:PL:PS:PID:PGT	2|2:0,0,30,0:30:90:90,90,90,90,90,0,200,200,200,200:61:group61:2|2	0|1:20,20,0,0:40:90:90,0,90,90,90,90,200,200,200,200:61:legacyB:0|1
+fabricated	72	partial	A	G,<NON_REF>	.	.	DP=80	GT:AD:DP:GQ:PL:PS:PID:PGT	0/0:40,0,0:40:90:0,90,90,200,200,200:.:.:.	0/.:20,20,0:40:90:90,0,90,200,200,200:61:legacyB:0|1
+fabricated	73	partial	A	G,<NON_REF>	.	.	DP=80	GT:AD:DP:GQ:PL:PS:PID:PGT	0/0:40,0,0:40:90:0,90,90,200,200,200:.:.:.	1|.:20,20,0:40:90:90,0,90,200,200,200:61:legacyB:0|1
+fabricated	74	missing-genotype-single-alt	A	G,<NON_REF>	.	.	DP=80	GT:AD:DP:GQ:PL:PS:PID:PGT	0/0:40,0,0:40:90:0,90,90,200,200,200:.:.:.	./.:0,40,0:40:90:90,90,0,200,200,200:61:legacyB:0|1
