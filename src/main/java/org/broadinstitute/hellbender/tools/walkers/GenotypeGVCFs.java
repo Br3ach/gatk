@@ -112,7 +112,6 @@ import static org.broadinstitute.hellbender.utils.variant.writers.IntervalFilter
 @DocumentedFeature
 public final class GenotypeGVCFs extends VariantLocusWalker {
 
-    public static final String PHASED_HOM_VAR_STRING = "1|1";
     public static final String ONLY_OUTPUT_CALLS_STARTING_IN_INTERVALS_FULL_NAME = "only-output-calls-starting-in-intervals";
     public static final String ALL_SITES_LONG_NAME = "include-non-variant-sites";
     public static final String ALL_SITES_SHORT_NAME = "all-sites";

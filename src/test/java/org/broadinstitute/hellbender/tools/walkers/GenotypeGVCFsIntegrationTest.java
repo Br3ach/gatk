@@ -1,16 +1,27 @@
 package org.broadinstitute.hellbender.tools.walkers;
 
+import htsjdk.samtools.SAMFileHeader;
+import htsjdk.samtools.SAMFileWriterFactory;
+import htsjdk.samtools.SAMReadGroupRecord;
+import htsjdk.samtools.SAMRecord;
+import htsjdk.samtools.SAMSequenceRecord;
 import htsjdk.samtools.reference.FastaReferenceWriterBuilder;
 import htsjdk.samtools.seekablestream.SeekablePathStream;
 import htsjdk.samtools.util.FileExtensions;
 import htsjdk.samtools.util.Locatable;
 import htsjdk.variant.utils.VCFHeaderReader;
+import com.google.common.hash.Hashing;
 import htsjdk.variant.variantcontext.Allele;
 import htsjdk.variant.variantcontext.Genotype;
+import htsjdk.variant.variantcontext.GenotypeBuilder;
+import htsjdk.variant.variantcontext.GenotypesContext;
 import htsjdk.variant.variantcontext.VariantContext;
+import htsjdk.variant.variantcontext.VariantContextBuilder;
 import htsjdk.variant.vcf.VCFConstants;
+import htsjdk.variant.vcf.VCFFileReader;
 import htsjdk.variant.vcf.VCFHeader;
 import htsjdk.variant.vcf.VCFHeaderLineCount;
+import htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.broadinstitute.barclay.argparser.CommandLineException;
@@ -25,11 +36,16 @@ import org.broadinstitute.hellbender.tools.genomicsdb.GenomicsDBImport;
 import org.broadinstitute.hellbender.tools.walkers.annotator.RMSMappingQuality;
 import org.broadinstitute.hellbender.tools.walkers.annotator.allelespecific.AS_QualByDepth;
 import org.broadinstitute.hellbender.tools.walkers.genotyper.GenotypeCalculationArgumentCollection;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.AssemblyBasedCallerUtils;
 import org.broadinstitute.hellbender.utils.SimpleInterval;
 import org.broadinstitute.hellbender.utils.Utils;
 import org.broadinstitute.hellbender.utils.io.IOUtils;
+import org.broadinstitute.hellbender.utils.haplotype.Event;
+import org.broadinstitute.hellbender.utils.haplotype.EventMap;
+import org.broadinstitute.hellbender.utils.haplotype.Haplotype;
 import org.broadinstitute.hellbender.utils.runtime.ProcessController;
 import org.broadinstitute.hellbender.utils.variant.GATKVCFConstants;
+import org.broadinstitute.hellbender.utils.variant.GATKVCFHeaderLines;
 import org.broadinstitute.hellbender.utils.variant.writers.IntervalFilteringVcfWriter;
 import org.broadinstitute.hellbender.utils.variant.VariantContextGetters;
 import org.testng.Assert;
@@ -278,11 +294,11 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         args.clear();
         args.add("--"+GenotypeCalculationArgumentCollection.MAX_ALTERNATE_ALLELES_LONG_NAME);
         args.add("8");
-        runGenotypeGVCFSAndAssertComparison(genomicsDBUri, expected, args, VariantContextTestUtils::assertVariantContextsHaveSameGenotypes, reference);
+        runGenotypeGVCFSAndAssertComparison(genomicsDBUri, expected, args, GenotypeGVCFsIntegrationTest::assertHistoricalGenotypesMatch, reference);
 
         // The default option with GenomicsDB input uses VCFCodec for decoding, test BCFCodec explicitly
         args.add("--"+GenomicsDBArgumentCollection.USE_BCF_CODEC_LONG_NAME);
-        runGenotypeGVCFSAndAssertComparison(genomicsDBUri, expected, args, VariantContextTestUtils::assertVariantContextsHaveSameGenotypes, reference);
+        runGenotypeGVCFSAndAssertComparison(genomicsDBUri, expected, args, GenotypeGVCFsIntegrationTest::assertHistoricalGenotypesMatch, reference);
     }
 
     @Test  //here GDBMaxAlts is greater than GGVCFsMaxAlts
@@ -421,7 +437,8 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         // runs in 0.06 minutes with no input intervals specified
         final List<VariantContext> expectedVC = VariantContextTestUtils.getVariantContexts(expected);
         final List<VariantContext> actualVC = VariantContextTestUtils.getVariantContexts(output);
-        VariantContextTestUtils.assertForEachElementInLists(actualVC, expectedVC, VariantContextTestUtils::assertVariantContextsHaveSameGenotypes);
+        assertLegacyPhaseMatchesGolden(actualVC, expectedVC, expected);
+        VariantContextTestUtils.assertForEachElementInLists(actualVC, expectedVC, GenotypeGVCFsIntegrationTest::assertHistoricalGenotypesMatch);
     }
 
     @Test(dataProvider = "getGVCFsForGenomicsDBOverMultipleIntervals")
@@ -454,12 +471,14 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
 
         final VCFHeader header = VCFHeaderReader.readHeaderFrom(new SeekablePathStream(IOUtils.getPath(expected.getAbsolutePath())));
         final List<String> attributesToFilter = Stream.concat(ATTRIBUTES_WITH_JITTER.stream(), ATTRIBUTES_TO_IGNORE.stream()).collect(Collectors.toList());
-        runGenotypeGVCFSAndAssertComparison(genomicsDBUri, expected, NO_EXTRA_ARGS, (a, e) -> VariantContextTestUtils.assertVariantContextsAreEqualAlleleOrderIndependent(a, e, ATTRIBUTES_TO_IGNORE, ATTRIBUTES_WITH_JITTER, header), reference);
+        runGenotypeGVCFSAndAssertComparison(genomicsDBUri, expected, NO_EXTRA_ARGS, (a, e) -> VariantContextTestUtils.assertVariantContextsAreEqualAlleleOrderIndependent(
+                withoutLegacyPhaseTags(a), withoutLegacyPhaseTags(e), ATTRIBUTES_TO_IGNORE, ATTRIBUTES_WITH_JITTER, header), reference);
 
         // The default option with GenomicsDB input uses VCFCodec for decoding, test BCFCodec explicitly
         final List<String> args = new ArrayList<String>();
         args.add("--"+GenomicsDBArgumentCollection.USE_BCF_CODEC_LONG_NAME);
-        runGenotypeGVCFSAndAssertComparison(genomicsDBUri, expected, args, (a, e) -> VariantContextTestUtils.assertVariantContextsAreEqualAlleleOrderIndependent(a, e, ATTRIBUTES_TO_IGNORE, ATTRIBUTES_WITH_JITTER, header), reference);
+        runGenotypeGVCFSAndAssertComparison(genomicsDBUri, expected, args, (a, e) -> VariantContextTestUtils.assertVariantContextsAreEqualAlleleOrderIndependent(
+                withoutLegacyPhaseTags(a), withoutLegacyPhaseTags(e), ATTRIBUTES_TO_IGNORE, ATTRIBUTES_WITH_JITTER, header), reference);
     }
 
     @Test(dataProvider = "gvcfsToGenotype")
@@ -470,14 +489,15 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
     private void assertVariantContextsMatch(File input, File expected, List<String> extraArgs, String reference) throws IOException {
         try {
             final VCFHeader header = VCFHeaderReader.readHeaderFrom(new SeekablePathStream(IOUtils.getPath(expected.getAbsolutePath())));
-            runGenotypeGVCFSAndAssertComparison(input, expected, extraArgs, (a, e) -> VariantContextTestUtils.assertVariantContextsAreEqualAlleleOrderIndependent(a, e, ATTRIBUTES_TO_IGNORE, ATTRIBUTES_WITH_JITTER, header), reference);
+            runGenotypeGVCFSAndAssertComparison(input, expected, extraArgs, (a, e) -> VariantContextTestUtils.assertVariantContextsAreEqualAlleleOrderIndependent(
+                withoutLegacyPhaseTags(a), withoutLegacyPhaseTags(e), ATTRIBUTES_TO_IGNORE, ATTRIBUTES_WITH_JITTER, header), reference);
         } catch (java.io.IOException e) {
             throw new AssertionError("There was a problem reading your expected input file");
         }
     }
 
     private void assertGenotypesMatch(File input, File expected, List<String> additionalArguments, String reference) throws IOException {
-        runGenotypeGVCFSAndAssertComparison(input, expected, additionalArguments, VariantContextTestUtils::assertVariantContextsHaveSameGenotypes,
+        runGenotypeGVCFSAndAssertComparison(input, expected, additionalArguments, GenotypeGVCFsIntegrationTest::assertHistoricalGenotypesMatch,
                 reference);
     }
 
@@ -499,7 +519,8 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
     @Test(dataProvider = "GVCFsWithNewMQFormat")
     public void assertNewMQWorks(File input, File expected, Locatable interval, String reference) throws IOException {
         final VCFHeader header = VCFHeaderReader.readHeaderFrom(new SeekablePathStream(IOUtils.getPath(expected.getAbsolutePath())));
-        runGenotypeGVCFSAndAssertComparison(input, expected, NO_EXTRA_ARGS, (a, e) -> VariantContextTestUtils.assertVariantContextsAreEqualAlleleOrderIndependent(a, e, ATTRIBUTES_TO_IGNORE, ATTRIBUTES_WITH_JITTER, header), reference);
+        runGenotypeGVCFSAndAssertComparison(input, expected, NO_EXTRA_ARGS, (a, e) -> VariantContextTestUtils.assertVariantContextsAreEqualAlleleOrderIndependent(
+                withoutLegacyPhaseTags(a), withoutLegacyPhaseTags(e), ATTRIBUTES_TO_IGNORE, ATTRIBUTES_WITH_JITTER, header), reference);
     }
 
     private void runGenotypeGVCFSAndAssertComparison(File input, File expected, List<String> additionalArguments, BiConsumer<VariantContext, VariantContext> assertion, String reference) throws IOException {
@@ -535,12 +556,79 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         if (! UPDATE_EXACT_MATCH_EXPECTED_OUTPUTS) {
             final List<VariantContext> expectedVC = VariantContextTestUtils.getVariantContexts(expected);
             final List<VariantContext> actualVC = VariantContextTestUtils.getVariantContexts(output);
+            assertLegacyPhaseMatchesGolden(actualVC, expectedVC, expected);
             try {
                 VariantContextTestUtils.assertForEachElementInLists(actualVC, expectedVC, assertion);
             } catch (final AssertionError error) {
                 throw error;
             }
         }
+    }
+
+    // The old golden VCFs predate allele-aware PGT. Pin the exact phase-only deltas
+    // by hashing sorted rows of locus, sample, GT, old PID/PGT and new PID/PGT.
+    // This keeps unchanged tags under test without rewriting the large fixtures.
+    private static final Map<String, String> LEGACY_PHASE_GOLDEN_DELTAS = Map.ofEntries(
+            Map.entry("CEUTrio.20.21.gatk3.7_30_ga4f720357.expected.vcf", "28:3ebab0c1d9c5d18d6ac9c4503c7e9c99d4fce5e0fabf783a2e527bbc5c2a303f"),
+            Map.entry("CEUTrio.20.gatk3.7_30_ga4f720357.expected.vcf", "14:5c164570997994ecee779a2c3de3e4a22d3703dd3bb6436bfb1a98e53adea4e9"),
+            Map.entry("CEUTrio.21.gatk3.7_30_ga4f720357.expected.vcf", "14:b3c88aeff1d228693da13730ddae398aa0bb64207c59fb0e5d9d68e6d414f79d"),
+            Map.entry("NA12878.mergedIntervals.vcf", "6:2b5b2da376598ed7bcb308782a13d5f1238da5f1dda2a31eb33a121a2c401e3f"),
+            Map.entry("combined.gatk3.7_30_ga4f720357.expected.vcf", "1800:b8540d04b7f3e8c234511d3a51904a563f435fb174e0ce1c3fdf29a4924026ce"),
+            Map.entry("gatk3.7_30_ga4f720357.24_sample.21.expected.vcf", "3:eceb672f367b2faf4356520a440349d6bbec3bb7a2ca652dd0c280dcb5844df3"),
+            Map.entry("multiSamples.expected.g.vcf", "42:aaa625d6d5bc464cafb1e0392362bc8eecb4e277f42f8ea2f0c63a7a1956a968"),
+            Map.entry("multiallelicQualRegression.expected.vcf", "26:2860f289d6c1f25cce58e886642b7923ab0ab9587d1179cb0d73661055089184"),
+            Map.entry("newMQcalc.combined.genotyped.vcf", "67:aa71027ad4e7e3c125e18f5ee8cc26f0a47156f72bc23b0e2924d822cad5621f"),
+            Map.entry("newMQcalc.singleSample.genotyped.vcf", "14:47a7492572c92436b0d0fea96ca5ef01c78f804e4e9b0897e4190c0c61923825"),
+            Map.entry("testAlleleSpecificAnnotations.CombineGVCF.expected.g.vcf", "2:8780d6a7ca3d50bd2b53143ff677abd5bb15516e5306e822efd3e44907bf6782"),
+            Map.entry("testSpanningDeletion.vcf", "4:0a5273bf7befaa3c8f96047e902ff4d91e44be7fefeaf2dfaff74dad70b765fa"),
+            Map.entry("testUpdatePGT.gatk3.7_30_ga4f720357.output.vcf", "8:4cdd18ab72232286ef52b2432b3ef5694b1f1f248e31553b06b85d94d603bc19"));
+
+    private static void assertLegacyPhaseMatchesGolden(final List<VariantContext> actual,
+                                                       final List<VariantContext> expected,
+                                                       final File expectedFile) {
+        Assert.assertEquals(actual.size(), expected.size());
+        final String pgt = GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY;
+        final String pid = GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY;
+        final List<String> changes = new ArrayList<>();
+        for (int i = 0; i < actual.size(); i++) {
+            final VariantContext a = actual.get(i);
+            final VariantContext e = expected.get(i);
+            Assert.assertEquals(a.getContig(), e.getContig());
+            Assert.assertEquals(a.getStart(), e.getStart());
+            for (final Genotype eg : e.getGenotypes()) {
+                final Genotype ag = a.getGenotype(eg.getSampleName());
+                final List<Object> oldPair = Arrays.asList(eg.getExtendedAttribute(pid), eg.getExtendedAttribute(pgt));
+                final List<Object> newPair = Arrays.asList(ag.getExtendedAttribute(pid), ag.getExtendedAttribute(pgt));
+                if (!oldPair.equals(newPair)) {
+                    changes.add(String.join("\t", e.getContig(), Integer.toString(e.getStart()), eg.getSampleName(),
+                            eg.getGenotypeString(), oldPair.toString(), newPair.toString()) + "\n");
+                }
+            }
+        }
+        Collections.sort(changes);
+        final String digest = Hashing.sha256().hashString(String.join("", changes), StandardCharsets.UTF_8).toString();
+        final String empty = "0:" + Hashing.sha256().hashString("", StandardCharsets.UTF_8);
+        Assert.assertEquals(changes.size() + ":" + digest, LEGACY_PHASE_GOLDEN_DELTAS.getOrDefault(expectedFile.getName(), empty),
+                "Unexpected PID/PGT changes for " + expectedFile.getName() + ". First changes: "
+                        + changes.stream().limit(5).collect(Collectors.joining()));
+    }
+
+    // These goldens predate allele-aware legacy phase handling. The dedicated PGT tests
+    // assert the tags directly; the historical comparisons still check GT, PS and the other fields.
+    private static void assertHistoricalGenotypesMatch(final VariantContext actual, final VariantContext expected) {
+        VariantContextTestUtils.assertVariantContextsHaveSameGenotypes(
+                withoutLegacyPhaseTags(actual), withoutLegacyPhaseTags(expected));
+    }
+
+    private static VariantContext withoutLegacyPhaseTags(final VariantContext vc) {
+        final GenotypesContext genotypes = GenotypesContext.create(vc.getNSamples());
+        for (final Genotype g : vc.getGenotypes()) {
+            final Map<String, Object> attributes = new HashMap<>(g.getExtendedAttributes());
+            attributes.remove(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY);
+            attributes.remove(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY);
+            genotypes.add(new GenotypeBuilder(g).noAttributes().attributes(attributes).make());
+        }
+        return new VariantContextBuilder(vc).genotypes(genotypes).make();
     }
 
     private void runGenotypeGVCFSAndAssertCount(final String input, final List<String> additionalArguments, final Integer count,
@@ -974,6 +1062,636 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         Assert.assertEquals(call.getAttributeAsInt(VCFConstants.ALLELE_COUNT_KEY, -1), 3);
         Assert.assertEquals(call.getAttributeAsInt(VCFConstants.ALLELE_NUMBER_KEY, -1), 3);
         Assert.assertEquals(gt.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY), "1|1|1");
+    }
+
+    @Test(dataProvider = "sourcePhaseTraversals")
+    public void testPhysicalPhaseFollowsAlleleIdentity(final String traversal) throws IOException {
+        final File input = createTempFile("physicalPhase", ".g.vcf");
+        Files.copy(getTestFile("physical-phase-pgt.g.vcf").toPath(), input.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        final Map<Integer, VariantContext> records = genotypePhaseFixture(input, traversal);
+        final boolean forced = "forced".equals(traversal);
+        final VariantContext spanned = records.get(65);
+        Assert.assertEquals(spanned.getAlternateAlleles(), forced
+                ? List.of(Allele.SPAN_DEL, Allele.ALT_G) : List.of(Allele.ALT_G, Allele.SPAN_DEL));
+        final int starIndex = spanned.getAlleleIndex(Allele.SPAN_DEL);
+        assertPhysicalPhase(spanned.getGenotype("A"), List.of(Allele.SPAN_DEL, Allele.SPAN_DEL),
+                61, starIndex + "|" + starIndex, "group61");
+        assertPhysicalPhase(spanned.getGenotype("B"), forced ? List.of(Allele.SPAN_DEL, Allele.ALT_G)
+                : List.of(Allele.ALT_G, Allele.SPAN_DEL),
+                61, forced ? null : "1|0", forced ? null : "legacy61");
+        final Genotype legacy = spanned.getGenotype("C");
+        Assert.assertFalse(legacy.isPhased());
+        Assert.assertEquals(new HashSet<>(legacy.getAlleles()), Set.of(Allele.ALT_G, Allele.SPAN_DEL));
+        Assert.assertEquals(legacy.getPloidy(), 2);
+        Assert.assertEquals(legacy.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY), "1|0");
+        Assert.assertEquals(legacy.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY), "legacy61");
+
+
+        final VariantContext parent = records.get(61);
+        assertPhysicalPhase(parent.getGenotype("A"), List.of(Allele.ALT_G, Allele.ALT_G), 61, "1|1", "group61");
+
+        final VariantContext pruned = records.get(70);
+        Assert.assertEquals(pruned.getAlternateAlleles(), List.of(Allele.ALT_G));
+        assertPhysicalPhase(pruned.getGenotype("A"), List.of(Allele.ALT_G, Allele.ALT_G), 70, "1|1", "group70");
+        assertPhysicalPhase(pruned.getGenotype("B"), List.of(pruned.getReference(), pruned.getReference()),
+                70, null, null);
+        assertPhysicalPhase(records.get(75).getGenotype("A"), List.of(Allele.ALT_C, Allele.ALT_C),
+                75, null, null);
+        final Genotype regenerated = records.get(80).getGenotype("A");
+        Assert.assertEquals(regenerated.getAlleles(), List.of(Allele.REF_A, Allele.ALT_G));
+        Assert.assertFalse(regenerated.isPhased());
+        Assert.assertEquals(regenerated.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY), "0|1");
+        Assert.assertEquals(regenerated.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY), "group80");
+
+    }
+
+    @DataProvider
+    public Object[][] sourcePhaseTraversals() {
+        return new Object[][]{{"ordinary"}, {"forced"}, {"all-sites"}};
+    }
+
+    private Map<Integer, VariantContext> genotypePhaseFixture(final File input, final String traversal) throws IOException {
+        return VariantContextTestUtils.getVariantContexts(genotypePhaseFixtureOutput(input, traversal)).stream()
+                .collect(Collectors.toMap(VariantContext::getStart, vc -> vc));
+    }
+
+    private File genotypePhaseFixtureOutput(final File input, final String traversal) throws IOException {
+        final File reference = createSourcePhaseReference();
+        runCommandLine(new ArgumentsBuilder().addInput(input).getArgsList(), "IndexFeatureFile");
+        return runPhaseGenotyping(input, reference, new SimpleInterval("fabricated", 61, 80), traversal);
+    }
+
+    private File createSourcePhaseReference() throws IOException {
+        final File reference = createTempFile("sourcePhase", ".fa");
+        try (final var writer = new FastaReferenceWriterBuilder().setFastaFile(reference.toPath())
+                .setMakeFaiOutput(true).setMakeDictOutput(true).build()) {
+            final String bases = "A".repeat(60) + "GAAGTCC" + "A".repeat(53);
+            writer.appendSequence("fabricated", "", bases.getBytes(StandardCharsets.US_ASCII));
+        }
+        return reference;
+    }
+
+    private File runPhaseGenotyping(final File input, final File reference, final SimpleInterval region, final String traversal) {
+        final File output = createTempFile("sourcePhase", ".vcf");
+        final ArgumentsBuilder args = new ArgumentsBuilder().addReference(reference).addVCF(input)
+                .addInterval(region).addOutput(output);
+        if ("forced".equals(traversal)) {
+            args.add(GenotypeGVCFs.FORCE_OUTPUT_INTERVALS_NAME, region.toString());
+        } else if ("all-sites".equals(traversal)) {
+            args.addFlag(GenotypeGVCFs.ALL_SITES_LONG_NAME);
+        }
+        runCommandLine(args);
+        return output;
+    }
+
+    @Test
+    public void testNativeHaplotypeCallerLegacyPhaseOnHomozygousAlt() throws IOException {
+        // Unique synthetic flanks and two SNPs close enough to share a default assembly region.
+        final String bases = "GACGAGCCGGGGGAGTGTGGGCTTGAAGCATACCCGTAGATCGAAATTGCTCTGCCGTTGTGAAGAGAAGCGCGGGGCGT"
+                + "GAAGGTAACTCGTTGCATGAGCGTTGGTGGCGTAGTATCCTAGAAACAATCTAGGCGCGGATAGGTACTTCACGACGACC"
+                + "GTATCTCGATGCGCGCTACTCCGTCCTATCTCGGTTTCGGCTTGGGTTTGGTACGGGGCTCTTGGGCCCTTATATCAGTC"
+                + "GGTCTCATTCGGCCTGGGACGAGGCGACCAACATCTCCCCCGCATTCGGGTTGATCTAAAACTGAAGTAGTCCCGATAAA"
+                + "AACGTAATCACTGAATGGTTTCCAGCAGCCGCTATGTTTAACTTCTAATACTTCCCTTCCGTTGGTTATAAGGTCGTCGG"
+                + "CAGAGCGTCTCGTCGAGTCTATGCGAGACCCAGCCCAAGCCGTAATTGCTTCCCCTCCGATGAGACTACCGTTATGGTTT"
+                + "GAATCTAGCGAGTTGATCGCGATCAGTCGTAACTTAATCCCTAGAAAGCCTTGATTAGAACTTCATGTAGATAGGGTTTT"
+                + "TCGTTCCACTGGAATAGTCAGTCGACGGAATATATGGAGGTACAGGTCTGTCTCGCAGTGCTGGGTAATCTAGAACGAAA"
+                + "ATCTTTGATTTTTGGAAGCAGAGGCCTAGTAGCTTATTCGGGGCATACCCGACGGCGATCACTAACTTACGGGGACTGGG"
+                + "TGTGGGTCACGACGTTCCAGTATGGTATTCCGTCACTCGTCGCGCGCTGCTTACTTGATGAGGGTGGCGCGATAGAACAA";
+        final File reference = createTempFile("nativeHomAltPhase", ".fa");
+        try (final var writer = new FastaReferenceWriterBuilder().setFastaFile(reference.toPath())
+                .setMakeFaiOutput(true).setMakeDictOutput(true).build()) {
+            writer.appendSequence("fabricated", "", bases.getBytes(StandardCharsets.US_ASCII));
+        }
+        final File bam = createTempFile("nativeHomAltPhase", ".bam");
+        final SAMFileHeader header = new SAMFileHeader();
+        header.addSequence(new SAMSequenceRecord("fabricated", bases.length()));
+        header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
+        final SAMReadGroupRecord group = new SAMReadGroupRecord("synthetic");
+        group.setSample("synthetic");
+        group.setPlatform("ILLUMINA");
+        header.addReadGroup(group);
+        try (final var writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, bam)) {
+            // Every read carries the first ALT. Only half carry the second ALT.
+            for (int start = 290; start < 310; start++) {
+                for (final boolean secondAlt : new boolean[]{false, true}) {
+                    final char[] sequence = bases.substring(start - 1, start + 149).toCharArray();
+                    sequence[380 - start] = 'A';
+                    if (secondAlt) {
+                        sequence[390 - start] = 'C';
+                    }
+                    for (final boolean reverse : new boolean[]{false, true}) {
+                        final SAMRecord read = new SAMRecord(header);
+                        read.setReadName("synthetic-" + start + "-" + secondAlt + "-" + reverse);
+                        read.setReferenceName("fabricated");
+                        read.setAlignmentStart(start);
+                        read.setMappingQuality(60);
+                        read.setCigarString("150M");
+                        read.setReadNegativeStrandFlag(reverse);
+                        read.setReadString(new String(sequence));
+                        read.setBaseQualityString("I".repeat(sequence.length));
+                        read.setAttribute("RG", group.getId());
+                        writer.addAlignment(read);
+                    }
+                }
+            }
+        }
+
+        final File gvcf = createTempFile("nativeHomAltPhase", ".g.vcf");
+        final ArgumentsBuilder caller = new ArgumentsBuilder().addReference(reference).addInput(bam)
+                .addInterval(new SimpleInterval("fabricated", 320, 480)).add("ERC", "GVCF")
+                .add("native-pair-hmm-threads", 2).addOutput(gvcf);
+        runCommandLine(caller.getArgsList(), "HaplotypeCaller");
+        assertNativeHomAltPhase(gvcf);
+        final SimpleInterval region = new SimpleInterval("fabricated", 370, 415);
+        for (final String traversal : List.of("ordinary", "forced", "all-sites")) {
+            assertNativeHomAltPhase(runPhaseGenotyping(gvcf, reference, region, traversal));
+        }
+    }
+
+    private static void assertNativeHomAltPhase(final File output) {
+        try (final VCFFileReader reader = new VCFFileReader(output, true)) {
+            try (final var records = reader.query("fabricated", 380, 380)) {
+                Assert.assertTrue(records.hasNext(), "Missing homozygous ALT record in " + output);
+                final VariantContext record = records.next();
+                Assert.assertEquals(record.getStart(), 380);
+                assertPhysicalPhase(record.getGenotype("synthetic"), List.of(Allele.ALT_A, Allele.ALT_A),
+                        380, "0|1", "380_C_A");
+                Assert.assertFalse(records.hasNext());
+            }
+            try (final var records = reader.query("fabricated", 390, 390)) {
+                Assert.assertTrue(records.hasNext(), "Missing heterozygous phase partner in " + output);
+                final VariantContext record = records.next();
+                Assert.assertEquals(record.getStart(), 390);
+                assertPhysicalPhase(record.getGenotype("synthetic"), List.of(Allele.REF_A, Allele.ALT_C),
+                        380, "0|1", "380_C_A");
+                Assert.assertFalse(records.hasNext());
+            }
+        }
+    }
+
+    @Test(dataProvider = "sourcePhaseTraversals")
+    public void testHaplotypeCallerLegacyPhaseOnHomozygousAlt(final String traversal) throws IOException {
+        final Event first = new Event("fabricated", 70, Allele.REF_A, Allele.ALT_C);
+        final Event second = new Event("fabricated", 75, Allele.REF_A, Allele.ALT_G);
+        final VariantContext homAlt = phaseProducerCall(first, List.of(Allele.ALT_C, Allele.ALT_C),
+                new int[]{0,40,0}, new int[]{90,90,0,200,200,200});
+        final VariantContext het = phaseProducerCall(second, List.of(Allele.REF_A, Allele.ALT_G),
+                new int[]{20,20,0}, new int[]{90,0,90,200,200,200});
+        final String reference = "A".repeat(60) + "GAAGTCC" + "A".repeat(53);
+        final String firstOnly = reference.substring(0,69) + "C" + reference.substring(70);
+        final String both = firstOnly.substring(0,74) + "G" + firstOnly.substring(75);
+        final Set<Haplotype> haplotypes = Set.of(phaseProducerHaplotype(reference, true),
+                phaseProducerHaplotype(firstOnly, false, first), phaseProducerHaplotype(both, false, first, second));
+        final List<VariantContext> source = AssemblyBasedCallerUtils.phaseCalls(List.of(homAlt, het), haplotypes);
+        assertPhysicalPhase(source.get(0).getGenotype("A"), List.of(Allele.ALT_C, Allele.ALT_C), 70, "0|1", "70_A_C");
+        assertPhysicalPhase(source.get(1).getGenotype("A"), List.of(Allele.REF_A, Allele.ALT_G), 70, "0|1", "70_A_C");
+        final File input = createTempFile("producerPhase", ".g.vcf");
+        final File template = getTestFile("physical-phase-source.g.vcf");
+        final VCFHeader header = VCFHeaderReader.readHeaderFrom(new SeekablePathStream(IOUtils.getPath(template.getAbsolutePath())));
+        try (final var writer = new VariantContextWriterBuilder().setOutputFile(input).clearOptions().build()) {
+            writer.writeHeader(new VCFHeader(header.getMetaDataInInputOrder(), List.of("A")));
+            source.forEach(writer::add);
+        }
+        final Map<Integer, VariantContext> result = genotypePhaseFixture(input, traversal);
+        assertPhysicalPhase(result.get(70).getGenotype("A"), List.of(Allele.ALT_C, Allele.ALT_C), 70, "0|1", "70_A_C");
+        assertPhysicalPhase(result.get(75).getGenotype("A"), List.of(Allele.REF_A, Allele.ALT_G), 70, "0|1", "70_A_C");
+    }
+
+    private static VariantContext phaseProducerCall(final Event event, final List<Allele> gt, final int[] ad, final int[] pl) {
+        return new VariantContextBuilder("fabricated", event.getContig(), event.getStart(), event.getStart(),
+                List.of(event.refAllele(), event.altAllele(), Allele.NON_REF_ALLELE)).attribute("DP", 40)
+                .genotypes(new GenotypeBuilder("A", gt).DP(40).GQ(90).AD(ad).PL(pl).make()).make();
+    }
+
+    private static Haplotype phaseProducerHaplotype(final String bases, final boolean isReference, final Event... events) {
+        final Haplotype haplotype = new Haplotype(bases.getBytes(StandardCharsets.US_ASCII), isReference);
+        haplotype.setEventMap(EventMap.of(events));
+        return haplotype;
+    }
+
+    @Test(dataProvider = "sourcePhaseTraversals")
+    public void testLegacyPhaseAcrossAltOrdersAndIndexedStar(final String traversal) throws IOException {
+        final File input = createTempFile("altOrderPhase", ".g.vcf");
+        Files.copy(getTestFile("physical-phase-source.g.vcf").toPath(), input.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        final Map<Integer, VariantContext> result = genotypePhaseFixture(input, traversal);
+        for (final int pos : List.of(65, 66)) {
+            final VariantContext vc = result.get(pos);
+            final int star = vc.getAlleleIndex(Allele.SPAN_DEL);
+            Assert.assertTrue(star > 0);
+            assertPhysicalPhase(vc.getGenotype("A"), List.of(Allele.SPAN_DEL, Allele.SPAN_DEL),
+                    61, star + "|" + star, "group61");
+            assertPhysicalPhase(vc.getGenotype("B"), List.of(vc.getReference(), Allele.ALT_G), 61, "0|1", "legacyB");
+        }
+    }
+
+    @DataProvider
+    public Object[][] indexedRefStarTraversals() {
+        return new Object[][]{{"ordinary", true}, {"forced", true}, {"all-sites", true}, {"forced", false}};
+    }
+
+    @Test(dataProvider = "indexedRefStarTraversals")
+    public void testIndexedPgtRemapRespectsWrittenLegacyHeader(final String traversal, final boolean legacyHeader)
+            throws IOException {
+        final File input = createTempFile("indexedRefStar", ".g.vcf");
+        final String original = Files.readString(getTestFile("physical-phase-indexed-ref-star.g.vcf").toPath());
+        final String legacyDescription = GATKVCFHeaderLines.getFormatLine(
+                GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY).getDescription();
+        Assert.assertTrue(original.contains(legacyDescription));
+        Files.writeString(input.toPath(), legacyHeader ? original : original.replace(legacyDescription, "PGT"));
+
+        final File output = genotypePhaseFixtureOutput(input, traversal);
+        final boolean forced = "forced".equals(traversal);
+        try (final VCFFileReader reader = new VCFFileReader(output, true)) {
+            final var pgtHeader = reader.getFileHeader().getFormatHeaderLine(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY);
+            Assert.assertEquals(pgtHeader.getDescription(), legacyHeader ? legacyDescription : "PGT");
+            Assert.assertEquals(pgtHeader.getCount(), 1);
+            try (final var records = reader.query("fabricated", 65, 65)) {
+                Assert.assertTrue(records.hasNext());
+                final VariantContext parent = records.next();
+                Assert.assertEquals(parent.getStart(), 61);
+                Assert.assertTrue(parent.getEnd() >= 65);
+                Assert.assertTrue(records.hasNext());
+                final VariantContext vc = records.next();
+                Assert.assertEquals(vc.getStart(), 65);
+                Assert.assertEquals(vc.getAlternateAlleles(), forced
+                        ? List.of(Allele.SPAN_DEL, Allele.ALT_G) : List.of(Allele.ALT_G, Allele.SPAN_DEL));
+                final int starIndex = vc.getAlleleIndex(Allele.SPAN_DEL);
+                final boolean collision = legacyHeader && forced;
+                assertPhysicalPhase(vc.getGenotype("B"), List.of(vc.getReference(), Allele.SPAN_DEL),
+                        61, collision ? null : "0|" + starIndex, collision ? null : "indexedB");
+                assertPhysicalPhase(vc.getGenotype("A"), List.of(Allele.SPAN_DEL, Allele.SPAN_DEL),
+                        61, starIndex + "|" + starIndex, "group61");
+                Assert.assertFalse(records.hasNext());
+            }
+            try (final var records = reader.query("fabricated", 70, 70)) {
+                Assert.assertTrue(records.hasNext());
+                final VariantContext vc = records.next();
+                Assert.assertEquals(vc.getStart(), 70);
+                Assert.assertEquals(vc.getAlternateAlleles(), List.of(Allele.ALT_G));
+                assertPhysicalPhase(vc.getGenotype("B"), List.of(Allele.REF_A, Allele.ALT_G),
+                        70, "0|1", "indexedConcrete");
+                Assert.assertFalse(records.hasNext());
+            }
+        }
+    }
+
+    @Test(dataProvider = "sourcePhaseTraversals")
+    public void testCompatibleAndConflictingPartialPhase(final String traversal) throws IOException {
+        final File input = createTempFile("partialPhase", ".g.vcf");
+        Files.copy(getTestFile("physical-phase-source.g.vcf").toPath(), input.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        final Map<Integer, VariantContext> result = genotypePhaseFixture(input, traversal);
+        final Genotype compatible = result.get(72).getGenotype("B");
+        Assert.assertEquals(compatible.getAlleles(), List.of(Allele.REF_A, Allele.ALT_G));
+        Assert.assertFalse(compatible.isPhased());
+        assertPhysicalPhaseTags(compatible, "0|1", "legacyB");
+        assertPhysicalPhase(result.get(73).getGenotype("B"), List.of(Allele.REF_A, Allele.ALT_G), 61, null, null);
+        final Genotype regeneratedHomAlt = result.get(74).getGenotype("B");
+        Assert.assertEquals(regeneratedHomAlt.getAlleles(), List.of(Allele.ALT_G, Allele.ALT_G));
+        assertPhysicalPhaseTags(regeneratedHomAlt, "0|1", "legacyB");
+    }
+
+    @Test(dataProvider = "sourcePhaseTraversals")
+    public void testCohortLegacyPhaseRequiresSourceAllele(final String traversal) throws IOException {
+        for (final String suffix : List.of("", "-reordered", "-source-known")) {
+            final File input = createTempFile("cohortPhase", ".g.vcf");
+            Files.copy(getTestFile("physical-phase-cohort" + suffix + ".g.vcf").toPath(), input.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING);
+            final VariantContext record = genotypePhaseFixture(input, traversal).get(75);
+            final Genotype gt = record.getGenotype("A");
+            final Allele alt = "-reordered".equals(suffix) ? Allele.ALT_C : Allele.ALT_G;
+            final boolean known = "-source-known".equals(suffix);
+            Assert.assertEquals(gt.getAlleles(), List.of(Allele.REF_A, alt));
+            Assert.assertEquals(String.valueOf(gt.getExtendedAttribute(VCFConstants.PHASE_SET_KEY)), "70");
+            assertPhysicalPhaseTags(gt, known ? "0|1" : null, known ? "70_A_C" : null);
+        }
+    }
+
+    @DataProvider
+    public Object[][] upstreamDeletionPhaseEncodings() {
+        return new Object[][]{{"0|1"}, {"1|1"}};
+    }
+
+    @Test(dataProvider = "upstreamDeletionPhaseEncodings")
+    public void testCombineDropsUnresolvedPhaseFromUpstreamDeletion(final String parentPgt) throws IOException {
+        final boolean homAltParent = "1|1".equals(parentPgt);
+        final File reference = createSourcePhaseReference();
+        final File deletion = createTempFile("phasedDeletion", ".g.vcf");
+        final File partner = createTempFile("cohortAlt", ".g.vcf");
+        final String sourceDeletion = Files.readString(getTestFile("physical-phase-spanning-deletion-sample.g.vcf").toPath());
+        Files.writeString(deletion.toPath(), homAltParent ? sourceDeletion.replace(
+                "0|1:0,70,0:70:90:90,0,90,0,90,90:61:61_GAAGTCC_G:0|1",
+                "1|1:0,70,0:70:90:90,90,0,80,80,1:61:61_GAAGTCC_G:1|1") : sourceDeletion);
+        Files.copy(getTestFile("physical-phase-spanning-partner-sample.g.vcf").toPath(), partner.toPath(),
+                StandardCopyOption.REPLACE_EXISTING);
+        for (final File input : List.of(deletion, partner)) {
+            runCommandLine(new ArgumentsBuilder().addInput(input).getArgsList(), "IndexFeatureFile");
+        }
+
+        final String parentPhaseId = "61_GAAGTCC_G";
+        final List<VariantContext> source = VariantContextTestUtils.getVariantContexts(deletion);
+        Assert.assertEquals(source.size(), 1);
+        Assert.assertEquals(source.get(0).getStart(), 61);
+        Assert.assertTrue(source.get(0).getEnd() >= 65);
+        final List<Allele> parentCall = List.of(homAltParent ? Allele.ALT_G : source.get(0).getReference(), Allele.ALT_G);
+        assertPhysicalPhase(source.get(0).getGenotype("A"), parentCall, 61, parentPgt, parentPhaseId);
+        final VariantContext partnerSource = VariantContextTestUtils.getVariantContexts(partner).get(0);
+        Assert.assertEquals(partnerSource.getStart(), 65);
+        Assert.assertEquals(partnerSource.getGenotype("B").getAlleles(), List.of(Allele.ALT_C, Allele.ALT_C));
+
+        final File combined = createTempFile("cohortSpanPhase", ".g.vcf");
+        final ArgumentsBuilder combine = new ArgumentsBuilder().addReference(reference)
+                .addVCF(deletion).addVCF(partner).addOutput(combined);
+        runCommandLine(combine.getArgsList(), "CombineGVCFs");
+
+        final VariantContext merged = VariantContextTestUtils.getVariantContexts(combined).stream()
+                .filter(vc -> vc.getStart() == 65).findFirst().orElseThrow();
+        Assert.assertEquals(merged.getAlternateAlleles(), List.of(Allele.ALT_C, Allele.SPAN_DEL, Allele.NON_REF_ALLELE));
+        // A has no record beginning at 65. CombineGVCFs kept A's phase tags from the spanning deletion.
+        assertPhysicalPhase(merged.getGenotype("A"), List.of(Allele.NO_CALL, Allele.NO_CALL), 61, parentPgt, parentPhaseId);
+
+        final SimpleInterval region = new SimpleInterval("fabricated", 61, 65);
+        for (final String traversal : List.of("ordinary", "forced", "all-sites")) {
+            final File output = runPhaseGenotyping(combined, reference, region, traversal);
+            try (final VCFFileReader reader = new VCFFileReader(output, true)) {
+                try (final var records = reader.query("fabricated", 61, 61)) {
+                    Assert.assertTrue(records.hasNext());
+                    final VariantContext parent = records.next();
+                    Assert.assertEquals(parent.getStart(), 61);
+                    assertPhysicalPhase(parent.getGenotype("A"), parentCall, 61, parentPgt, parentPhaseId);
+                    Assert.assertFalse(records.hasNext());
+                }
+                try (final var records = reader.query("fabricated", 65, 65)) {
+                    Assert.assertTrue(records.hasNext());
+                    final VariantContext parent = records.next();
+                    Assert.assertEquals(parent.getStart(), 61);
+                    Assert.assertTrue(parent.getEnd() >= 65);
+                    Assert.assertTrue(records.hasNext());
+                    final VariantContext child = records.next();
+                    Assert.assertEquals(child.getStart(), 65);
+                    Assert.assertEquals(child.getAlternateAlleles(), List.of(Allele.ALT_C));
+                    assertPhysicalPhase(child.getGenotype("A"), List.of(homAltParent ? Allele.ALT_C : child.getReference(), Allele.ALT_C),
+                            61, null, null);
+                    Assert.assertFalse(records.hasNext());
+                }
+            }
+        }
+    }
+
+    @DataProvider
+    public Object[][] indexedCohortInputOrders() {
+        return new Object[][]{{true, false}, {false, false}, {true, true}, {false, true}};
+    }
+
+    @Test(dataProvider = "indexedCohortInputOrders")
+    public void testCombinePreservesOnlyValidIndexedPhaseInBothAltOrders(final boolean phaseSourceFirst,
+                                                                    final boolean callGenotypes) throws IOException {
+        final File reference = createSourcePhaseReference();
+        final String sampleFixture = callGenotypes ? "physical-phase-indexed-called-cohort-sample.g.vcf"
+                : "physical-phase-indexed-cohort-sample.g.vcf";
+        final File combined = combineIndexedCohort(reference, sampleFixture, "physical-phase-indexed-cohort-partner.g.vcf",
+                phaseSourceFirst, callGenotypes);
+        final String phaseId = "75_A_G";
+        final VariantContext original = VariantContextTestUtils.getVariantContexts(getTestFile(sampleFixture)).get(0);
+        Assert.assertEquals(original.getAlternateAlleles(), List.of(Allele.ALT_G, Allele.NON_REF_ALLELE));
+        final List<Allele> sourceCall = List.of(callGenotypes ? Allele.REF_A : Allele.ALT_G, Allele.ALT_G);
+        final String sourcePgt = callGenotypes ? "0|1" : "1|1";
+        assertPhysicalPhase(original.getGenotype("A"), sourceCall, 75, sourcePgt, phaseId);
+
+        final VariantContext merged = VariantContextTestUtils.getVariantContexts(combined).get(0);
+        Assert.assertEquals(merged.getStart(), 75);
+        Assert.assertEquals(merged.getAlternateAlleles(), phaseSourceFirst
+                ? List.of(Allele.ALT_C, Allele.ALT_G, Allele.NON_REF_ALLELE)
+                : List.of(Allele.ALT_G, Allele.ALT_C, Allele.NON_REF_ALLELE));
+        final String mergedPgt = phaseSourceFirst ? (callGenotypes ? "0|2" : "2|2") : sourcePgt;
+        assertPhysicalPhase(merged.getGenotype("A"), callGenotypes ? sourceCall : List.of(Allele.NO_CALL, Allele.NO_CALL),
+                75, mergedPgt, phaseId);
+
+        // No-call provenance is still unavailable to GenotypeGVCFs, even after Combine remaps the tag.
+        final boolean keepPhase = callGenotypes;
+        final List<Allele> outputCall = callGenotypes ? sourceCall : List.of(Allele.ALT_C, Allele.ALT_C);
+        final List<Allele> outputAlts = callGenotypes ? merged.getAlternateAlleles().subList(0, 2) : List.of(Allele.ALT_C);
+        final SimpleInterval region = new SimpleInterval("fabricated", 75, 75);
+        for (final String traversal : List.of("ordinary", "forced", "all-sites")) {
+            final File output = runPhaseGenotyping(combined, reference, region, traversal);
+            try (final VCFFileReader reader = new VCFFileReader(output, true);
+                 final var records = reader.query("fabricated", 75, 75)) {
+                Assert.assertEquals(reader.getFileHeader().getFormatHeaderLine(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY)
+                        .getDescription(), "Allele-indexed physical phase");
+                Assert.assertTrue(records.hasNext());
+                final VariantContext record = records.next();
+                Assert.assertEquals(record.getStart(), 75);
+                Assert.assertEquals(record.getAlternateAlleles(), outputAlts);
+                assertPhysicalPhase(record.getGenotype("A"), outputCall, 75,
+                        keepPhase ? mergedPgt : null, keepPhase ? phaseId : null);
+                Assert.assertFalse(records.hasNext());
+            }
+        }
+    }
+
+    @DataProvider
+    public Object[][] indexedCohortPartialAndAltAlt() {
+        return new Object[][]{{true, true}, {true, false}, {false, true}, {false, false}};
+    }
+
+    @Test(dataProvider = "indexedCohortPartialAndAltAlt")
+    public void testCombineRemapsIndexedPhaseForPartialAndAltAltGt(final boolean partial,
+                                                                   final boolean phaseSourceFirst) throws IOException {
+        final File reference = createSourcePhaseReference();
+        final String sampleFixture = partial ? "physical-phase-indexed-partial-source.g.vcf"
+                : "physical-phase-indexed-alt-alt-source.g.vcf";
+        final String partnerFixture = partial ? "physical-phase-indexed-cohort-partner.g.vcf"
+                : "physical-phase-indexed-alt-alt-partner.g.vcf";
+        final File combined = combineIndexedCohort(reference, sampleFixture, partnerFixture, phaseSourceFirst, true);
+        final List<VariantContext> sourceRecords = VariantContextTestUtils.getVariantContexts(getTestFile(sampleFixture));
+        final VariantContext source = sourceRecords.get(sourceRecords.size() - 1);
+        final List<Allele> sourceGt = partial ? List.of(Allele.REF_A, Allele.NO_CALL) : List.of(Allele.ALT_G, Allele.ALT_C);
+        final int ps = partial ? 75 : 70;
+        final String pid = partial ? "75_A_G" : "70_A_T";
+        final Genotype original = source.getGenotype("A");
+        Assert.assertEquals(original.getAlleles(), sourceGt);
+        Assert.assertEquals(original.isPhased(), partial);
+        assertPhysicalPhaseTags(original, partial ? "0|1" : "1|2", pid);
+
+        final List<Allele> alts = phaseSourceFirst ? List.of(Allele.ALT_C, Allele.ALT_G) : List.of(Allele.ALT_G, Allele.ALT_C);
+        final List<VariantContext> combinedRecords = VariantContextTestUtils.getVariantContexts(combined);
+        final VariantContext merged = combinedRecords.get(combinedRecords.size() - 1);
+        Assert.assertEquals(merged.getStart(), 75);
+        Assert.assertEquals(merged.getAlternateAlleles(), List.of(alts.get(0), alts.get(1), Allele.NON_REF_ALLELE));
+        final String expectedPgt = partial ? (phaseSourceFirst ? "0|2" : "0|1") : (phaseSourceFirst ? "2|1" : "1|2");
+        final Genotype mergedGt = merged.getGenotype("A");
+        Assert.assertEquals(mergedGt.getAlleles(), sourceGt);
+        Assert.assertEquals(mergedGt.isPhased(), partial);
+        Assert.assertEquals(String.valueOf(mergedGt.getExtendedAttribute(VCFConstants.PHASE_SET_KEY)), Integer.toString(ps));
+        assertPhysicalPhaseTags(mergedGt, expectedPgt, pid);
+
+        final SimpleInterval region = new SimpleInterval("fabricated", ps, 75);
+        for (final String traversal : List.of("ordinary", "forced", "all-sites")) {
+            final File output = runPhaseGenotyping(combined, reference, region, traversal);
+            try (final VCFFileReader reader = new VCFFileReader(output, true);
+                 final var records = reader.query("fabricated", 75, 75)) {
+                final VariantContext result = records.next();
+                Assert.assertEquals(result.getAlternateAlleles(), partial ? List.of(Allele.ALT_C) : alts);
+                final Genotype gt = result.getGenotype("A");
+                // A partial GT regens as REF/C, so its original G phase cannot survive.
+                // The ALT/ALT genotype is unphased; compare its dosage independently of PGT.
+                Assert.assertEquals(gt.getAlleles(), partial ? List.of(Allele.REF_A, Allele.ALT_C) : alts);
+                Assert.assertEquals(gt.isPhased(), partial);
+                Assert.assertEquals(String.valueOf(gt.getExtendedAttribute(VCFConstants.PHASE_SET_KEY)), Integer.toString(ps));
+                assertPhysicalPhaseTags(gt, partial ? null : expectedPgt, partial ? null : pid);
+                Assert.assertFalse(records.hasNext());
+                if (!partial) {
+                    try (final var anchorRecords = reader.query("fabricated", 70, 70)) {
+                        final Genotype anchor = anchorRecords.next().getGenotype("A");
+                        Assert.assertEquals(anchor.getAlleles(), List.of(Allele.REF_A, Allele.ALT_T));
+                        Assert.assertFalse(anchor.isPhased());
+                        Assert.assertEquals(String.valueOf(anchor.getExtendedAttribute(VCFConstants.PHASE_SET_KEY)), "70");
+                        assertPhysicalPhaseTags(anchor, "0|1", pid);
+                        Assert.assertFalse(anchorRecords.hasNext());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testCombineClearsUnmappableIndexedPhase() throws IOException {
+        final File reference = createSourcePhaseReference();
+        final File output = combineIndexedCohort(reference, "physical-phase-indexed-unmappable-source.g.vcf",
+                "physical-phase-indexed-cohort-partner.g.vcf", true, true);
+        final List<VariantContext> records = VariantContextTestUtils.getVariantContexts(output);
+        Assert.assertEquals(records.stream().map(VariantContext::getStart).collect(Collectors.toList()), List.of(75, 76, 77));
+        // The source tokens address NON_REF, an out-of-range index, and a genotype-incompatible allele pair.
+        for (final VariantContext record : records) {
+            assertPhysicalPhase(record.getGenotype("A"), List.of(Allele.REF_A, Allele.ALT_G), record.getStart(), null, null);
+        }
+    }
+
+    @DataProvider
+    public Object[][] mixedPhaseHeaderInputOrders() {
+        return new Object[][]{{true}, {false}};
+    }
+
+    @Test(dataProvider = "mixedPhaseHeaderInputOrders")
+    public void testCombineDoesNotWritePhaseUnderTheWrongHeader(final boolean phaseSourceFirst) throws IOException {
+        final File reference = createSourcePhaseReference();
+        final File output = combineIndexedCohort(reference, "physical-phase-indexed-called-cohort-sample.g.vcf",
+                "physical-phase-legacy-cohort-partner.g.vcf", phaseSourceFirst, true);
+        try (final VCFFileReader reader = new VCFFileReader(output, true);
+             final var records = reader.query("fabricated", 75, 75)) {
+            final String pgtKey = GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY;
+            final String description = reader.getFileHeader().getFormatHeaderLine(pgtKey).getDescription();
+            final boolean indexedOutput = "Allele-indexed physical phase".equals(description);
+            Assert.assertTrue(indexedOutput || GATKVCFHeaderLines.getFormatLine(pgtKey).getDescription().equals(description));
+            final VariantContext record = records.next();
+            final String indexedPgt = "0|" + record.getAlleleIndex(Allele.ALT_G);
+            assertPhysicalPhase(record.getGenotype("A"), List.of(Allele.REF_A, Allele.ALT_G), 75,
+                    indexedOutput ? indexedPgt : null, indexedOutput ? "75_A_G" : null);
+            assertPhysicalPhase(record.getGenotype("B"), List.of(Allele.REF_A, Allele.ALT_C), 75,
+                    indexedOutput ? null : "0|1", indexedOutput ? null : "75_A_C");
+            Assert.assertFalse(records.hasNext());
+        }
+    }
+
+    @DataProvider
+    public Object[][] phaseShardInputOrdersAndFormats() {
+        return new Object[][]{{true, false}, {false, false}, {true, true}, {false, true}};
+    }
+
+    @Test(dataProvider = "phaseShardInputOrdersAndFormats")
+    public void testCombineUsesEachInputPhaseDeclarationForSameSampleShards(final boolean indexedFirst,
+                                                                           final boolean bcf) throws IOException {
+        final File reference = createSourcePhaseReference();
+        final File indexedInput = getTestFile("physical-phase-indexed-cohort-shard.g.vcf");
+        final File legacyInput = getTestFile("physical-phase-legacy-cohort-shard.g.vcf");
+        final File combined;
+        if (bcf) {
+            combined = combineIndexedCohort(reference, writePhaseShardBcf(indexedInput),
+                    writePhaseShardBcf(legacyInput), indexedFirst, true);
+        } else {
+            combined = combineIndexedCohort(reference, indexedInput.getName(), legacyInput.getName(), indexedFirst, true);
+        }
+
+        try (final VCFFileReader reader = new VCFFileReader(combined, true);
+             final var records = reader.query("fabricated", 70, 75)) {
+            Assert.assertEquals(reader.getFileHeader().getGenotypeSamples(), List.of("A"));
+            final String pgtKey = GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY;
+            Assert.assertEquals(reader.getFileHeader().getFormatHeaderLine(pgtKey).getDescription(),
+                    indexedFirst ? "Allele-indexed physical phase" : GATKVCFHeaderLines.getFormatLine(pgtKey).getDescription());
+            final VariantContext indexed = records.next();
+            Assert.assertEquals(indexed.getStart(), 70);
+            Assert.assertEquals(indexed.getAlternateAlleles(), List.of(Allele.ALT_G, Allele.NON_REF_ALLELE));
+            assertPhysicalPhase(indexed.getGenotype("A"), List.of(Allele.REF_A, Allele.ALT_G), 70,
+                    indexedFirst ? "0|1" : null, indexedFirst ? "70_A_G" : null);
+            final VariantContext legacy = records.next();
+            Assert.assertEquals(legacy.getStart(), 75);
+            Assert.assertEquals(legacy.getAlternateAlleles(), List.of(Allele.ALT_C, Allele.NON_REF_ALLELE));
+            assertPhysicalPhase(legacy.getGenotype("A"), List.of(Allele.REF_A, Allele.ALT_C), 75,
+                    indexedFirst ? null : "0|1", indexedFirst ? null : "75_A_C");
+            Assert.assertFalse(records.hasNext());
+        }
+    }
+
+    private File writePhaseShardBcf(final File fixture) {
+        final File bcf = createTempFile("phaseShard", ".bcf");
+        try (final VCFFileReader reader = new VCFFileReader(fixture, false);
+             final var writer = new VariantContextWriterBuilder().setOutputFile(bcf).clearOptions().build()) {
+            writer.writeHeader(reader.getFileHeader());
+            reader.forEach(writer::add);
+        }
+        return bcf;
+    }
+
+    private File combineIndexedCohort(final File reference, final String sampleFixture, final String partnerFixture,
+                                      final boolean phaseSourceFirst, final boolean callGenotypes) throws IOException {
+        final File phaseSource = createTempFile("indexedPhaseSource", ".g.vcf");
+        final File partner = createTempFile("indexedPhasePartner", ".g.vcf");
+        Files.copy(getTestFile(sampleFixture).toPath(), phaseSource.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        Files.copy(getTestFile(partnerFixture).toPath(), partner.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        return combineIndexedCohort(reference, phaseSource, partner, phaseSourceFirst, callGenotypes);
+    }
+
+    private File combineIndexedCohort(final File reference, final File phaseSource, final File partner,
+                                      final boolean phaseSourceFirst, final boolean callGenotypes) {
+        for (final File input : List.of(phaseSource, partner)) {
+            runCommandLine(new ArgumentsBuilder().addInput(input).getArgsList(), "IndexFeatureFile");
+        }
+
+        final File combined = createTempFile("indexedCohortPhase", ".g.vcf");
+        final ArgumentsBuilder combine = new ArgumentsBuilder().addReference(reference).addOutput(combined);
+        for (final File input : phaseSourceFirst ? List.of(phaseSource, partner) : List.of(partner, phaseSource)) {
+            combine.addVCF(input);
+        }
+        if (callGenotypes) {
+            combine.add("call-genotypes", "true");
+        }
+        runCommandLine(combine.getArgsList(), "CombineGVCFs");
+        return combined;
+    }
+
+    @Test(dataProvider = "sourcePhaseTraversals")
+    public void testUnspecifiedPgtEncodingDropsAmbiguousRemap(final String traversal) throws IOException {
+        final File input = createTempFile("unknownEncodingPhase", ".g.vcf");
+        final String original = Files.readString(getTestFile("physical-phase-source.g.vcf").toPath());
+        final String description = GATKVCFHeaderLines.getFormatLine(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY).getDescription();
+        Files.writeString(input.toPath(), original.replace(description, "PGT"));
+        final VariantContext record = genotypePhaseFixture(input, traversal).get(66);
+        final Genotype gt = record.getGenotype("B");
+        Assert.assertEquals(gt.getAlleles(), List.of(record.getReference(), Allele.ALT_G));
+        final boolean ambiguous = record.getAlleleIndex(Allele.ALT_G) != 1;
+        assertPhysicalPhaseTags(gt, ambiguous ? null : "0|1", ambiguous ? null : "legacyB");
+    }
+
+    private static void assertPhysicalPhase(final Genotype gt, final List<Allele> alleles,
+                                            final int ps, final String pgt, final String pid) {
+        Assert.assertEquals(gt.getAlleles(), alleles);
+        Assert.assertTrue(gt.isPhased());
+        Assert.assertEquals(String.valueOf(gt.getExtendedAttribute(VCFConstants.PHASE_SET_KEY)), Integer.toString(ps));
+        assertPhysicalPhaseTags(gt, pgt, pid);
+    }
+
+    private static void assertPhysicalPhaseTags(final Genotype gt, final String pgt, final String pid) {
+        Assert.assertEquals(gt.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY), pgt);
+        Assert.assertEquals(gt.getExtendedAttribute(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY), pid);
     }
 
     @Test

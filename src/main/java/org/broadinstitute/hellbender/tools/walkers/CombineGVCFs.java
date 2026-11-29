@@ -274,7 +274,18 @@ public final class CombineGVCFs extends MultiVariantWalkerGroupedOnStart {
 
         vcfWriter = getVCFWriter();
 
-        referenceConfidenceVariantContextMerger = new ReferenceConfidenceVariantContextMerger(annotationEngine, getHeaderForVariants(), somaticInput, dropSomaticFilteringAnnotations, makeGenotypeCalls);
+        final Set<String> indexedPhaseSources = new HashSet<>();
+        if (!somaticInput) {
+            // The merged header can hide disagreements between input declarations.
+            for (final var input : getDrivingVariantsFeatureInputs()) {
+                final VCFHeader header = (VCFHeader) getHeaderForFeatures(input);
+                if (GenotypeGVCFsEngine.hasIndexedPhaseFormat(header)) {
+                    indexedPhaseSources.add(input.getName());
+                }
+            }
+        }
+        referenceConfidenceVariantContextMerger = new ReferenceConfidenceVariantContextMerger(annotationEngine,
+                getHeaderForVariants(), somaticInput, dropSomaticFilteringAnnotations, makeGenotypeCalls, indexedPhaseSources);
 
         //now that we have all the VCF headers, initialize the annotations (this is particularly important to turn off RankSumTest dithering in integration tests)'
         sequenceDictionary = getBestAvailableSequenceDictionary();

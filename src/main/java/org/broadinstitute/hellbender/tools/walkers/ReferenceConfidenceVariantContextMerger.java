@@ -35,6 +35,8 @@ public final class ReferenceConfidenceVariantContextMerger {
     private static VCFHeader vcfInputHeader = null;
     protected final VariantAnnotatorEngine annotatorEngine;
     private final boolean doSomaticMerge;
+    private final Set<String> indexedPhaseSources;
+    private final boolean indexedPhaseOutput;
     protected boolean dropSomaticFilteringAnnotations;
     protected boolean callGTAlleles;
     protected final OneShotLogger oneShotAnnotationLogger = new OneShotLogger(this.getClass());
@@ -63,7 +65,15 @@ public final class ReferenceConfidenceVariantContextMerger {
     }
 
     public ReferenceConfidenceVariantContextMerger(VariantAnnotatorEngine engine, final VCFHeader inputHeader, boolean somaticInput, boolean dropSomaticFilteringAnnotations, boolean callGTAlleles) {
+        this(engine, inputHeader, somaticInput, dropSomaticFilteringAnnotations, callGTAlleles, Collections.emptySet());
+    }
+
+    ReferenceConfidenceVariantContextMerger(final VariantAnnotatorEngine engine, final VCFHeader inputHeader,
+                                            final boolean somaticInput, final boolean dropSomaticFilteringAnnotations,
+                                            final boolean callGTAlleles, final Set<String> indexedPhaseSources) {
         Utils.nonNull(inputHeader, "A VCF header must be provided");
+        this.indexedPhaseSources = Set.copyOf(indexedPhaseSources);
+        this.indexedPhaseOutput = GenotypeGVCFsEngine.hasIndexedPhaseFormat(inputHeader);
 
         annotatorEngine = engine;
         vcfInputHeader = inputHeader;
@@ -663,10 +673,46 @@ public final class ReferenceConfidenceVariantContextMerger {
                     genotypeBuilder, assignmentMethod,
                     g.hasLikelihoods() ? g.getLikelihoods().getAsVector() : null,
                     targetAlleles, new GenotypeBuilder(g).alleles(originalGTAlleles).make(), null);
-            mergedGenotypes.add(genotypeBuilder.make());
+            final Genotype merged = genotypeBuilder.make();
+            mergedGenotypes.add(indexedPhaseSources.isEmpty() ? merged
+                    : remapIndexedPhase(vc, remappedAlleles, targetAlleles, g, merged));
         }
 
         return mergedGenotypes;
+    }
+
+    private Genotype remapIndexedPhase(final VariantContext vc, final List<Allele> remappedAlleles,
+                                       final List<Allele> targetAlleles, final Genotype original, final Genotype merged) {
+        final String pgtKey = GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY;
+        final String pidKey = GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY;
+        if (!original.hasExtendedAttribute(pgtKey) && !original.hasExtendedAttribute(pidKey)) {
+            return merged;
+        }
+        final boolean indexedInput = indexedPhaseSources.contains(vc.getSource());
+        if (!indexedInput && !indexedPhaseOutput) {
+            return merged;
+        }
+        // A spanning record has no reference allele at this locus. Its phase tag belongs to the earlier site.
+        final String pgt = indexedInput && indexedPhaseOutput && !remappedAlleles.get(0).isNoCall()
+                && original.hasExtendedAttribute(pgtKey) ? original.getExtendedAttribute(pgtKey).toString() : null;
+        if (pgt != null) {
+            final List<Allele> phase = GenotypeGVCFsEngine.parseIndexedPhase(pgt, vc.getAlleles(), original.getPloidy());
+            if (phase != null && phase.stream().allMatch(a -> a.isCalled() && !a.equals(Allele.NON_REF_ALLELE))
+                    && GenotypeGVCFsEngine.matchesKnownAlleles(phase, original.getAlleles(), original.isPhased())) {
+                final List<Allele> mapped = phase.stream().map(a -> remappedAlleles.get(vc.getAlleleIndex(a)))
+                        .collect(Collectors.toList());
+                if (targetAlleles.containsAll(mapped)
+                        && GenotypeGVCFsEngine.matchesKnownAlleles(mapped, merged.getAlleles(), merged.isPhased())) {
+                    final String updatedPgt = mapped.stream().map(a -> String.valueOf(targetAlleles.indexOf(a)))
+                            .collect(Collectors.joining("|"));
+                    return pgt.equals(updatedPgt) ? merged : new GenotypeBuilder(merged).attribute(pgtKey, updatedPgt).make();
+                }
+            }
+        }
+        final Map<String, Object> attributes = new HashMap<>(merged.getExtendedAttributes());
+        attributes.remove(pgtKey);
+        attributes.remove(pidKey);
+        return new GenotypeBuilder(merged).noAttributes().attributes(attributes).make();
     }
 
     /**
