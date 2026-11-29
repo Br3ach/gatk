@@ -154,7 +154,10 @@ public class GenotypeGVCFsEngine
                 regenotypeVC(mergedVC, ref, features, outputNonVariants, exactStarts.size() == 1 ? exactStarts.get(0) : null,
                         annotateOutput);
 
-        if (!somaticInput && regenotypedVC != null) {
+        if (somaticInput) {
+            return ReferenceConfidenceVariantContextMerger.omitUndeclaredSomaticFallbackAD(regenotypedVC, selected, outputHeader);
+        }
+        if (regenotypedVC != null) {
             genotypingEngine.recordSampleDeletions(regenotypedVC);
         }
         return regenotypedVC;
