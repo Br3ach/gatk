@@ -693,12 +693,12 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         if (! UPDATE_EXACT_MATCH_EXPECTED_OUTPUTS) {
             final List<VariantContext> expectedVC = VariantContextTestUtils.getVariantContexts(expected);
             final List<VariantContext> actualVC = VariantContextTestUtils.getVariantContexts(output);
-            assertLegacyPhaseMatchesGolden(actualVC, expectedVC, expected);
             try {
                 VariantContextTestUtils.assertForEachElementInLists(actualVC, expectedVC, assertion);
             } catch (final AssertionError error) {
                 throw error;
             }
+            assertLegacyPhaseMatchesGolden(actualVC, expectedVC, expected);
         }
     }
 
@@ -4217,16 +4217,28 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
                     final VariantContext child = records.next();
                     Assert.assertEquals(child.getStart(), 65);
                     Assert.assertEquals(child.getAlternateAlleles(), List.of(Allele.ALT_C));
-                    Assert.assertEquals(child.getGenotype("B").getAlleles(), List.of(Allele.ALT_C, Allele.ALT_C));
+                    final Genotype partnerCall = child.getGenotype("B");
+                    Assert.assertEquals(partnerCall.getAlleles(), List.of(Allele.ALT_C, Allele.ALT_C));
+                    final Genotype deletionSample = child.getGenotype("A");
                     if (homAltParent) {
-                        assertPhysicalPhase(child.getGenotype("A"), List.of(Allele.ALT_C, Allele.ALT_C), 61, null, null);
+                        Assert.assertEquals(deletionSample.getAlleles(), List.of(Allele.NO_CALL, Allele.NO_CALL));
+                        Assert.assertFalse(deletionSample.hasPL());
+                        Assert.assertFalse(deletionSample.hasGQ());
+                        Assert.assertEquals(deletionSample.getAD(), new int[]{0, 0});
+                        Assert.assertEquals(deletionSample.getDP(), 70);
+                        Assert.assertEquals(partnerCall.getAD(), new int[]{0, 40});
+                        Assert.assertEquals(partnerCall.getDP(), 40);
+                        Assert.assertEquals(partnerCall.getPL(), new int[]{90, 90, 0});
+                        Assert.assertEquals(partnerCall.getGQ(), 90);
+                        Assert.assertEquals(child.getAttributeAsInt(VCFConstants.ALLELE_COUNT_KEY, -1), 2);
+                        Assert.assertEquals(child.getAttributeAsInt(VCFConstants.ALLELE_NUMBER_KEY, -1), 2);
+                        Assert.assertEquals(child.getAttributeAsDouble(VCFConstants.ALLELE_FREQUENCY_KEY, -1), 1.0);
                     } else {
-                        final Genotype partial = child.getGenotype("A");
-                        Assert.assertEquals(partial.getAlleles(), List.of(child.getReference(), Allele.NO_CALL));
-                        Assert.assertFalse(partial.isPhased());
-                        Assert.assertFalse(partial.hasExtendedAttribute(VCFConstants.PHASE_SET_KEY));
-                        assertPhysicalPhaseTags(partial, null, null);
+                        Assert.assertEquals(deletionSample.getAlleles(), List.of(child.getReference(), Allele.NO_CALL));
                     }
+                    Assert.assertFalse(deletionSample.isPhased());
+                    Assert.assertFalse(deletionSample.hasExtendedAttribute(VCFConstants.PHASE_SET_KEY));
+                    assertPhysicalPhaseTags(deletionSample, null, null);
                     Assert.assertFalse(records.hasNext());
                 }
             }

@@ -173,10 +173,7 @@ public abstract class GenotypingEngine<Config extends StandardCallerArgumentColl
             final int ploidy = genotype.getPloidy() > 0 ? genotype.getPloidy() : configuration.genotypeArgs.samplePloidy;
             final int limit = dosage.getOrDefault(genotype.getSampleName(), 0);
             final boolean confidenceOnlyRef = !genotype.hasPL() && genotype.isHomRef() && genotype.getGQ() > 0;
-            if (limit >= ploidy && !confidenceOnlyRef) {
-                eligible.add(genotype);
-                continue;
-            }
+            final boolean fullDeletionDosage = limit >= ploidy && !confidenceOnlyRef;
             if (confidenceOnlyRef && ploidy != 2) {
                 // The AF calculator has no approximation for these ploidies. Preserve the existing hard reference call.
                 hardCalls.add(genotype);
@@ -189,6 +186,21 @@ public abstract class GenotypingEngine<Config extends StandardCallerArgumentColl
             List<Allele> supported = GATKVariantContextUtils.noCallAlleles(ploidy);
             if (likelihoods != null && likelihoods.length == GenotypeLikelihoods.numLikelihoods(vc.getNAlleles(), ploidy)) {
                 final int[] originalPLs = originalLikelihoods(exactSource, genotype.getSampleName(), ploidy, sourceAlleles.size());
+                final int best = GenotypeUtils.uniqueBestLikelihood(likelihoods);
+                final int originalBest = originalPLs == null ? -1 : GenotypeUtils.uniqueBestLikelihood(originalPLs);
+                final List<Allele> bestCall = best < 0 ? Collections.emptyList() : GenotypesCache.get(ploidy, best).asAlleleList(vc.getAlleles());
+                final boolean originalWinnerMatches = best >= 0 && originalBest >= 0 && GenotypeUtils.sameAlleleCopies(
+                        bestCall, GenotypesCache.get(ploidy, originalBest).asAlleleList(sourceAlleles));
+                final boolean callableWinner = best >= 0 && bestCall.stream()
+                        .noneMatch(allele -> allele.isSymbolic() && !GATKVCFConstants.isSpanningDeletion(allele));
+                if (fullDeletionDosage) {
+                    // No dosage masking is needed, but allele pruning can still remove a supported star winner.
+                    if (callableWinner && originalWinnerMatches && bestCall.stream().anyMatch(GATKVCFConstants::isSpanningDeletion)) {
+                        independentCalls.put(genotype.getSampleName(), new GenotypeBuilder(genotype).alleles(bestCall).make());
+                    }
+                    eligible.add(genotype);
+                    continue;
+                }
                 final int[] starCopies = starDosageByPloidy.computeIfAbsent(ploidy, p -> {
                     final int[] counts = new int[likelihoods.length];
                     for (final GenotypeAlleleCounts state : GenotypeAlleleCounts.iterable(p, vc.getNAlleles())) {
@@ -198,13 +210,7 @@ public abstract class GenotypingEngine<Config extends StandardCallerArgumentColl
                     }
                     return counts;
                 });
-                final int best = GenotypeUtils.uniqueBestLikelihood(likelihoods);
-                final int originalBest = originalPLs == null ? -1 : GenotypeUtils.uniqueBestLikelihood(originalPLs);
-                final List<Allele> bestCall = best < 0 ? Collections.emptyList() : GenotypesCache.get(ploidy, best).asAlleleList(vc.getAlleles());
-                if (best >= 0 && starCopies[best] <= limit
-                        && bestCall.stream().noneMatch(allele -> allele.isSymbolic() && !GATKVCFConstants.isSpanningDeletion(allele))
-                        && (originalPLs == null || originalBest >= 0 && GenotypeUtils.sameAlleleCopies(bestCall,
-                        GenotypesCache.get(ploidy, originalBest).asAlleleList(sourceAlleles)))) {
+                if (callableWinner && starCopies[best] <= limit && (originalPLs == null || originalWinnerMatches)) {
                     final int[] masked = likelihoods.clone();
                     for (int i = 0; i < masked.length; i++) {
                         if (starCopies[i] > limit) {
@@ -219,6 +225,10 @@ public abstract class GenotypingEngine<Config extends StandardCallerArgumentColl
                 if (originalPLs != null) {
                     supported = independentlySupportedCopies(vc.getAlleles(), sourceAlleles, ploidy, originalPLs, limit);
                 }
+            }
+            if (fullDeletionDosage) {
+                eligible.add(genotype);
+                continue;
             }
             prunedDiploidLikelihoods |= GenotypeUtils.isDiploidWithLikelihoods(genotype)
                     || GenotypeUtils.isCalledAndDiploidWithLikelihoodsOrWithGQ(genotype);
