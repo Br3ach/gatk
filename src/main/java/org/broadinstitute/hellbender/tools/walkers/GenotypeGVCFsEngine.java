@@ -328,6 +328,7 @@ public class GenotypeGVCFsEngine
 
         final VariantContext result;
         boolean preserveForcedCalls = false;
+        boolean preserveReferenceGq = false;
 
         // only re-genotype polymorphic sites
         if ( originalVC.isVariant()  && originalVC.getAttributeAsInt(VCFConstants.DEPTH_KEY,0) > 0 ) {
@@ -343,6 +344,7 @@ public class GenotypeGVCFsEngine
                 // were generated and keyed on the un reverseTrimmed alleles from the starting VariantContexts. Thus reversing the order will make
                 // it difficult to recover the data mapping due to the keyed alleles no longer being present in the variant context.
                 preserveForcedCalls = genotyped.preserveForcedCalls();
+                preserveReferenceGq = preserveForcedCalls && genotyped.prunedGenotypeEvidence();
                 final VariantContext phased = restorePhase(regenotypedVC, phaseSource, originalVC.getReference());
                 final VariantContext withGenotypingAnnotations =
                         addGenotypingAnnotations(originalVC, phased, genotyped.prunedDiploidLikelihoods(),
@@ -377,11 +379,11 @@ public class GenotypeGVCFsEngine
             final VariantContext annotated = annotateOutput
                     ? annotationEngine.annotateContext(call, features, ref, null, a -> true) : call;
             return new VariantContextBuilder(annotated)
-                    .genotypes(cleanupGenotypeAnnotations(annotated, false, keepSB, false, allowFallbackAD)).make();
+                    .genotypes(cleanupGenotypeAnnotations(annotated, false, keepSB, false, false, allowFallbackAD)).make();
         } else if (includeNonVariants) {
             // For monomorphic sites we need to make sure e.g. the hom ref genotypes are created and only then are passed to the annotation engine.
             final VariantContext cleaned = new VariantContextBuilder(result)
-                    .genotypes(cleanupGenotypeAnnotations(result, true, false, preserveForcedCalls, allowFallbackAD)).make();
+                    .genotypes(cleanupGenotypeAnnotations(result, true, false, preserveForcedCalls, preserveReferenceGq, allowFallbackAD)).make();
             final VariantContext preannotated = removeStaleGqSummaries(originalVC, cleaned);
             final boolean annotatePreservedCounts = preserveForcedCalls && !result.isVariant()
                     && annotationEngine.getInfoAnnotations().stream().anyMatch(ChromosomeCounts.class::isInstance);
@@ -945,12 +947,12 @@ public class GenotypeGVCFsEngine
     @VisibleForTesting
     static List<Genotype> cleanupGenotypeAnnotations(final VariantContext vc, final boolean createRefGTs,
                                                      final boolean keepSB, final boolean preserveForcedCalls) {
-        return cleanupGenotypeAnnotations(vc, createRefGTs, keepSB, preserveForcedCalls, true);
+        return cleanupGenotypeAnnotations(vc, createRefGTs, keepSB, preserveForcedCalls, preserveForcedCalls, true);
     }
 
     private static List<Genotype> cleanupGenotypeAnnotations(final VariantContext vc, final boolean createRefGTs,
                                                             final boolean keepSB, final boolean preserveForcedCalls,
-                                                            final boolean allowFallbackAD) {
+                                                            final boolean preserveReferenceGq, final boolean allowFallbackAD) {
         final GenotypesContext oldGTs = vc.getGenotypes();
         final List<Genotype> recoveredGs = new ArrayList<>(oldGTs.size());
         for ( final Genotype oldGT : oldGTs ) {
@@ -979,7 +981,7 @@ public class GenotypeGVCFsEngine
 
             final boolean preserveCall = preserveForcedCalls && (oldGT.isMixed()
                     || oldGT.isNoCall() && !oldGT.hasGQ() && !oldGT.hasPL()
-                    || oldGT.isHomRef() && oldGT.getPloidy() != 2 && oldGT.getGQ() > 0 && !oldGT.hasPL());
+                    || preserveReferenceGq && oldGT.isHomRef() && oldGT.getPloidy() != 2 && oldGT.getGQ() > 0 && !oldGT.hasPL());
             if (createRefGTs && !preserveCall) {
                  //keep 0 depth samples and 0 GQ samples as no-call
                 if (depth > 0 && oldGT.hasGQ()) {
