@@ -135,7 +135,7 @@ public class GenotypeGVCFsEngine
                               ReferenceConfidenceVariantContextMerger merger, boolean somaticInput, double tlodThreshold,
                               double sqThreshold, double afTolerance, final boolean outputNonVariants, final boolean annotateOutput)
     {
-        final List<VariantContext> variantsToProcess = getVariantSubsetToProcess(loc, variants);
+        final List<VariantContext> variantsToProcess = getVariantSubsetToProcess(loc, variants, outputNonVariants);
 
         if (dragStrParams == null || genotypeArgs.dontUseDragstrPriors) {
             ref.setWindow(10, 10); //TODO this matches the gatk3 behavior but may be unnecessary
@@ -798,14 +798,17 @@ public class GenotypeGVCFsEngine
 
     // Preserve all-sites selection. In a single-sample locus traversal, an exact-start record also takes
     // precedence over spanning records so the same sample's depth is not counted again.
-    private List<VariantContext> getVariantSubsetToProcess(final Locatable loc, List<VariantContext> preProcessedVariants) {
-        if (includeNonVariants || (preProcessedVariants.size() > 1 && inputVCFHeader.getNGenotypeSamples() == 1)) {
+    private List<VariantContext> getVariantSubsetToProcess(final Locatable loc, final List<VariantContext> preProcessedVariants,
+                                                          final boolean outputNonVariants) {
+        final boolean selectExactStart = includeNonVariants
+                || (preProcessedVariants.size() > 1 && inputVCFHeader.getNGenotypeSamples() == 1);
+        if (selectExactStart || outputNonVariants) {
             final List<VariantContext> matchingStart =
                     preProcessedVariants.stream().filter(vc -> vc.getStart() == loc.getStart()).collect(Collectors.toList());
-            if (matchingStart.size() == 1) {
+            if (selectExactStart && matchingStart.size() == 1) {
                 return matchingStart;
             }
-            if (includeNonVariants && matchingStart.size() > 1) {
+            if (outputNonVariants && matchingStart.size() > 1) {
                 throw new IllegalStateException(
                         String.format(
                                 "Variant input contains more than one variant starting at location: %s",

@@ -434,7 +434,7 @@ public final class ValidateVariantsIntegrationTest extends CommandLineProgramTes
         appender.start();
         validatorLogger.addAppender(appender);
         try {
-            runCommandLine(args);
+            runCommandLine(args.add("verbosity", "WARNING"));
             return warnings.toString();
         } finally {
             validatorLogger.removeAppender(appender);
