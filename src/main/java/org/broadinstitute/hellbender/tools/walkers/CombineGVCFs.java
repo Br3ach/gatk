@@ -317,8 +317,6 @@ public final class CombineGVCFs extends MultiVariantWalkerGroupedOnStart {
         // create the annotation engine
         annotationEngine = new VariantAnnotatorEngine(makeVariantAnnotations(), dbsnp.dbsnp, Collections.emptyList(), false, false);
 
-        vcfWriter = getVCFWriter();
-
         final Set<String> indexedPhaseSources = new HashSet<>();
         if (!somaticInput) {
             // The merged header can hide disagreements between input declarations.
@@ -329,6 +327,9 @@ public final class CombineGVCFs extends MultiVariantWalkerGroupedOnStart {
                 }
             }
         }
+        final boolean verifiesMaskedPhase = !makeGenotypeCalls && !indexedPhaseSources.isEmpty()
+                && GenotypeGVCFsEngine.hasIndexedPhaseFormat(getHeaderForVariants());
+        vcfWriter = getVCFWriter(verifiesMaskedPhase);
         referenceConfidenceVariantContextMerger = new ReferenceConfidenceVariantContextMerger(annotationEngine,
                 getHeaderForVariants(), somaticInput, dropSomaticFilteringAnnotations, makeGenotypeCalls, indexedPhaseSources);
 
@@ -342,13 +343,17 @@ public final class CombineGVCFs extends MultiVariantWalkerGroupedOnStart {
         }
     }
 
-    private VariantContextWriter getVCFWriter() {
+    private VariantContextWriter getVCFWriter(final boolean verifiesMaskedPhase) {
         final SortedSet<String> samples = getSamplesForVariants();
 
         final VCFHeader inputVCFHeader = new VCFHeader(getHeaderForVariants().getMetaDataInInputOrder(), samples);
 
         final Set<VCFHeaderLine> headerLines = new LinkedHashSet<>(inputVCFHeader.getMetaDataInInputOrder());
         headerLines.addAll(getDefaultToolVCFHeaderLines());
+        headerLines.removeIf(line -> line.getKey().equals(GenotypeGVCFsEngine.MASKED_INDEXED_PHASE_HEADER.getKey()));
+        if (verifiesMaskedPhase) {
+            headerLines.add(GenotypeGVCFsEngine.MASKED_INDEXED_PHASE_HEADER);
+        }
 
         headerLines.addAll(annotationEngine.getVCFAnnotationDescriptions());
 

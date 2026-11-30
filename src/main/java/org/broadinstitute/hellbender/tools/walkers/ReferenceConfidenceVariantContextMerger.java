@@ -220,6 +220,10 @@ public final class ReferenceConfidenceVariantContextMerger {
 
         final String ID = rsIDs.isEmpty() ? VCFConstants.EMPTY_ID_FIELD : String.join(",", rsIDs);
 
+        // Do not certify a phase tag when more than one record contributed a genotype for a sample.
+        final boolean ambiguousMaskedPhase = !callGTAlleles && indexedPhaseOutput && !indexedPhaseSources.isEmpty()
+                && genotypes.stream().map(Genotype::getSampleName).distinct().count() != genotypes.size();
+
         // note that in order to calculate the end position, we need a list of alleles that doesn't include anything symbolic
         final VariantContextBuilder builder = new VariantContextBuilder()
                 .source(name)
@@ -230,6 +234,12 @@ public final class ReferenceConfidenceVariantContextMerger {
                 .computeEndFromAlleles(nonSymbolicAlleles(allelesList), loc.getStart(), loc.getStart())
                 .genotypes(genotypes).unfiltered()
                 .attributes(new TreeMap<>(attributes)).log10PError(CommonInfo.NO_LOG10_PERROR);  // we will need to re-genotype later
+        if (ambiguousMaskedPhase) {
+            final Map<String, Long> sampleCounts = genotypes.stream()
+                    .collect(Collectors.groupingBy(Genotype::getSampleName, Collectors.counting()));
+            builder.genotypes(genotypes.stream().map(g -> g.isNoCall() && g.isPhased() && sampleCounts.get(g.getSampleName()) > 1
+                    ? withoutPhysicalPhase(g) : g).toList());
+        }
         if (doSomaticMerge) {
             //if all samples are filtered, this will apply all those filters to the VCF
             if (aggregatedFilters.isEmpty() || sawPassSample) {
@@ -749,7 +759,12 @@ public final class ReferenceConfidenceVariantContextMerger {
                 && original.hasExtendedAttribute(pgtKey) ? original.getExtendedAttribute(pgtKey).toString() : null;
         if (pgt != null) {
             final List<Allele> phase = GenotypeGVCFsEngine.parseIndexedPhase(pgt, vc.getAlleles(), original.getPloidy());
+            final boolean verifiesMaskedPhase = !callGTAlleles && merged.isNoCall() && merged.isPhased();
             if (phase != null && phase.stream().allMatch(a -> a.isCalled() && !a.equals(Allele.NON_REF_ALLELE))
+                    && (!verifiesMaskedPhase || (original.getPloidy() == 2 && original.isCalled()
+                        && original.isPhased() && phase.equals(original.getAlleles())
+                        && GenotypeGVCFsEngine.phaseAttribute(original, pidKey) != null
+                        && GenotypeGVCFsEngine.phaseAttribute(original, VCFConstants.PHASE_SET_KEY) != null))
                     && GenotypeGVCFsEngine.matchesKnownAlleles(phase, original.getAlleles(), original.isPhased())) {
                 final List<Allele> mapped = phase.stream().map(a -> remappedAlleles.get(vc.getAlleleIndex(a)))
                         .collect(Collectors.toList());
@@ -761,10 +776,14 @@ public final class ReferenceConfidenceVariantContextMerger {
                 }
             }
         }
-        final Map<String, Object> attributes = new HashMap<>(merged.getExtendedAttributes());
-        attributes.remove(pgtKey);
-        attributes.remove(pidKey);
-        return new GenotypeBuilder(merged).noAttributes().attributes(attributes).make();
+        return withoutPhysicalPhase(merged);
+    }
+
+    private static Genotype withoutPhysicalPhase(final Genotype genotype) {
+        final Map<String, Object> attributes = new HashMap<>(genotype.getExtendedAttributes());
+        attributes.remove(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY);
+        attributes.remove(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY);
+        return new GenotypeBuilder(genotype).noAttributes().attributes(attributes).make();
     }
 
     /**

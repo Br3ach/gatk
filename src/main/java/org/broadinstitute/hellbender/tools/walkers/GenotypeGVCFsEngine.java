@@ -164,6 +164,18 @@ public class GenotypeGVCFsEngine
     }
 
     private static final String INDEXED_PHASE_DESCRIPTION = "Allele-indexed physical phase";
+    // CombineGVCFs verifies indexed phase against the called genotype before replacing it with a no-call.
+    // The declaration applies to phased no-calls at variant records, not reference blocks.
+    static final VCFHeaderLine MASKED_INDEXED_PHASE_HEADER = new VCFHeaderLine("GATKIndexedPhaseBeforeMasking", "1");
+
+    static String phaseAttribute(final Genotype genotype, final String key) {
+        final Object value = genotype.getExtendedAttribute(key);
+        if (value == null) {
+            return null;
+        }
+        final String text = value.toString();
+        return text.isBlank() || VCFConstants.MISSING_VALUE_v4.equals(text) ? null : text;
+    }
 
     private static String physicalPhaseDescription(final VCFHeader header) {
         final VCFFormatHeaderLine format = header.getFormatHeaderLine(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY);
@@ -179,8 +191,9 @@ public class GenotypeGVCFsEngine
                                            final Genotype before, final VariantContext result,
                                            final List<Allele> outputAlleles, final Genotype after,
                                            final List<Allele> concreteSourceAlts, final boolean hasLegacyFormat,
-                                           final boolean hasIndexedFormat, final String pgt) {
+                                           final boolean hasIndexedFormat, final boolean verifiesMaskedPhase, final String pgt) {
         if (!after.isCalled() || after.isHomRef() || before.getPloidy() != after.getPloidy()
+                || (after.getPloidy() == 1 && !hasIndexedFormat)
                 || after.getAlleles().contains(Allele.NO_CALL) || after.getAlleles().contains(Allele.NON_REF_ALLELE)
                 || before.getAlleles().contains(Allele.NON_REF_ALLELE)) {
             return null;
@@ -194,9 +207,20 @@ public class GenotypeGVCFsEngine
             return null;
         }
 
+        final boolean verifiedMaskedCall = before.isNoCall() && before.isPhased() && verifiesMaskedPhase
+                && !concreteSourceAlts.isEmpty();
+        if (verifiedMaskedCall) {
+            final String ps = phaseAttribute(before, VCFConstants.PHASE_SET_KEY);
+            if (before.getPloidy() != 2 || !after.isPhased()
+                    || phaseAttribute(before, GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_ID_KEY) == null
+                    || ps == null || !ps.equals(phaseAttribute(after, VCFConstants.PHASE_SET_KEY))) {
+                return null;
+            }
+        }
+
         // CombineGVCFs can keep phase tags after removing GT and changing the ALT list.
         // With multiple concrete ALTs or a spanning deletion, a no-call cannot establish the tagged allele.
-        if (before.isNoCall() && (concreteSourceAlts.size() > 1 || sourceAlleles.contains(Allele.SPAN_DEL)
+        if (before.isNoCall() && !verifiedMaskedCall && (concreteSourceAlts.size() > 1 || sourceAlleles.contains(Allele.SPAN_DEL)
                 || sourceAlleles.contains(GATKVCFConstants.SPANNING_DELETION_SYMBOLIC_ALLELE_DEPRECATED))) {
             return null;
         }
@@ -382,6 +406,8 @@ public class GenotypeGVCFsEngine
         final String psKey = VCFConstants.PHASE_SET_KEY;
         final String description = physicalPhaseDescription(inputVCFHeader);
         final boolean indexed = INDEXED_PHASE_DESCRIPTION.equals(description);
+        final boolean verifiesMaskedPhase = indexed
+                && MASKED_INDEXED_PHASE_HEADER.equals(inputVCFHeader.getMetaDataLine(MASKED_INDEXED_PHASE_HEADER.getKey()));
         final boolean legacy = GATKVCFHeaderLines.getFormatLine(pgtKey).getDescription().equals(description)
                 || "Physical phasing haplotype information, describing how the alternate alleles are phased in relation to one another".equals(description);
         final List<Allele> sourceAlleles = source == null ? List.of()
@@ -415,15 +441,28 @@ public class GenotypeGVCFsEngine
                     }
                 }
                 final Object sourcePgt = before.getExtendedAttribute(pgtKey);
+                // CombineGVCFs checked these indexed slots against the called GT before masking it.
+                // Keep #9545's restoration of their order and phase set before validating the emitted tag.
+                final boolean verifiedMaskedCall = verifiesMaskedPhase && before.isNoCall() && before.isPhased()
+                        && before.getPloidy() == 2 && !concreteAlts.isEmpty();
+                if (verifiedMaskedCall && explicitPS && sourcePgt != null && phaseAttribute(before, pidKey) != null) {
+                    final List<Allele> tagged = parseIndexedPhase(sourcePgt.toString(), sourceAlleles, before.getPloidy());
+                    if (tagged != null && !tagged.contains(Allele.NON_REF_ALLELE)
+                            && GenotypeUtils.sameAlleleCopies(tagged, written)) {
+                        builder.alleles(tagged.stream().map(a -> call.getAlleles().get(outputAlleles.indexOf(a))).toList())
+                                .phased(true).attribute(psKey, ps);
+                        attrs.put(psKey, ps);
+                    }
+                }
                 final String pgt = sourcePgt == null ? null : mapPhysicalPhase(source, sourceAlleles, before, call,
-                        outputAlleles, builder.make(), concreteAlts, legacy, indexed, sourcePgt.toString());
+                        outputAlleles, builder.make(), concreteAlts, legacy, indexed, verifiesMaskedPhase, sourcePgt.toString());
                 if (pgt != null) {
                     attrs.put(pgtKey, pgt);
                     if (before.hasExtendedAttribute(pidKey)) {
                         attrs.put(pidKey, before.getExtendedAttribute(pidKey));
                     }
                     // Some merged records carry valid phase tags while their input GT is a placeholder.
-                    if (before.isNoCall() && explicitPS) {
+                    if (before.isNoCall() && explicitPS && !verifiedMaskedCall) {
                         if (!before.isPhased()) {
                             attrs.put(psKey, ps);
                         } else {
@@ -853,6 +892,7 @@ public class GenotypeGVCFsEngine
     public VariantContextWriter setupVCFWriter(Set<VCFHeaderLine> defaultToolVCFHeaderLines, boolean keepCombined, DbsnpArgumentCollection dbsnp, VariantContextWriter vcfWriter) {
         final Set<VCFHeaderLine> headerLines = new LinkedHashSet<>(inputVCFHeader.getMetaDataInInputOrder());
         headerLines.addAll(defaultToolVCFHeaderLines);
+        headerLines.removeIf(line -> line.getKey().equals(MASKED_INDEXED_PHASE_HEADER.getKey()));
 
         // Remove GCVFBlocks
         headerLines.removeIf(vcfHeaderLine -> vcfHeaderLine.getKey().startsWith(GVCF_BLOCK));
