@@ -3850,16 +3850,12 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         final File input = createTempFile("physicalPhase", ".g.vcf");
         Files.copy(getTestFile("physical-phase-pgt.g.vcf").toPath(), input.toPath(), StandardCopyOption.REPLACE_EXISTING);
         final Map<Integer, VariantContext> records = genotypePhaseFixture(input, traversal);
-        final boolean forced = "forced".equals(traversal);
         final VariantContext spanned = records.get(65);
-        Assert.assertEquals(spanned.getAlternateAlleles(), forced
-                ? List.of(Allele.SPAN_DEL, Allele.ALT_G) : List.of(Allele.ALT_G, Allele.SPAN_DEL));
+        Assert.assertEquals(spanned.getAlternateAlleles(), List.of(Allele.ALT_G, Allele.SPAN_DEL));
         final int starIndex = spanned.getAlleleIndex(Allele.SPAN_DEL);
         assertPhysicalPhase(spanned.getGenotype("A"), List.of(Allele.SPAN_DEL, Allele.SPAN_DEL),
                 61, starIndex + "|" + starIndex, "group61");
-        assertPhysicalPhase(spanned.getGenotype("B"), forced ? List.of(Allele.SPAN_DEL, Allele.ALT_G)
-                : List.of(Allele.ALT_G, Allele.SPAN_DEL),
-                61, forced ? null : "1|0", forced ? null : "legacy61");
+        assertPhysicalPhase(spanned.getGenotype("B"), List.of(Allele.ALT_G, Allele.SPAN_DEL), 61, "1|0", "legacy61");
         final Genotype legacy = spanned.getGenotype("C");
         Assert.assertFalse(legacy.isPhased());
         Assert.assertEquals(new HashSet<>(legacy.getAlleles()), Set.of(Allele.ALT_G, Allele.SPAN_DEL));
@@ -4067,21 +4063,23 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
 
     @DataProvider
     public Object[][] indexedRefStarTraversals() {
-        return new Object[][]{{"ordinary", true}, {"forced", true}, {"all-sites", true}, {"forced", false}};
+        return new Object[][]{{"ordinary", true, false}, {"forced", true, false}, {"all-sites", true, false},
+                {"forced", false, false}, {"forced", true, true}, {"forced", false, true}};
     }
 
     @Test(dataProvider = "indexedRefStarTraversals")
-    public void testIndexedPgtRemapRespectsWrittenLegacyHeader(final String traversal, final boolean legacyHeader)
-            throws IOException {
+    public void testIndexedPgtRemapRespectsWrittenLegacyHeader(final String traversal, final boolean legacyHeader,
+                                                               final boolean pruneLeadingAlt) throws IOException {
         final File input = createTempFile("indexedRefStar", ".g.vcf");
-        final String original = Files.readString(getTestFile("physical-phase-indexed-ref-star.g.vcf").toPath());
+        final String fixture = pruneLeadingAlt ? "physical-phase-indexed-ref-star-prune.g.vcf"
+                : "physical-phase-indexed-ref-star.g.vcf";
+        final String original = Files.readString(getTestFile(fixture).toPath());
         final String legacyDescription = GATKVCFHeaderLines.getFormatLine(
                 GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY).getDescription();
         Assert.assertTrue(original.contains(legacyDescription));
         Files.writeString(input.toPath(), legacyHeader ? original : original.replace(legacyDescription, "PGT"));
 
         final File output = genotypePhaseFixtureOutput(input, traversal);
-        final boolean forced = "forced".equals(traversal);
         try (final VCFFileReader reader = new VCFFileReader(output, true)) {
             final var pgtHeader = reader.getFileHeader().getFormatHeaderLine(GATKVCFConstants.HAPLOTYPE_CALLER_PHASING_GT_KEY);
             Assert.assertEquals(pgtHeader.getDescription(), legacyHeader ? legacyDescription : "PGT");
@@ -4094,10 +4092,10 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
                 Assert.assertTrue(records.hasNext());
                 final VariantContext vc = records.next();
                 Assert.assertEquals(vc.getStart(), 65);
-                Assert.assertEquals(vc.getAlternateAlleles(), forced
+                Assert.assertEquals(vc.getAlternateAlleles(), pruneLeadingAlt
                         ? List.of(Allele.SPAN_DEL, Allele.ALT_G) : List.of(Allele.ALT_G, Allele.SPAN_DEL));
                 final int starIndex = vc.getAlleleIndex(Allele.SPAN_DEL);
-                final boolean collision = legacyHeader && forced;
+                final boolean collision = legacyHeader && starIndex == 1;
                 assertPhysicalPhase(vc.getGenotype("B"), List.of(vc.getReference(), Allele.SPAN_DEL),
                         61, collision ? null : "0|" + starIndex, collision ? null : "indexedB");
                 assertPhysicalPhase(vc.getGenotype("A"), List.of(Allele.SPAN_DEL, Allele.SPAN_DEL),
@@ -4219,8 +4217,16 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
                     final VariantContext child = records.next();
                     Assert.assertEquals(child.getStart(), 65);
                     Assert.assertEquals(child.getAlternateAlleles(), List.of(Allele.ALT_C));
-                    assertPhysicalPhase(child.getGenotype("A"), List.of(homAltParent ? Allele.ALT_C : child.getReference(), Allele.ALT_C),
-                            61, null, null);
+                    Assert.assertEquals(child.getGenotype("B").getAlleles(), List.of(Allele.ALT_C, Allele.ALT_C));
+                    if (homAltParent) {
+                        assertPhysicalPhase(child.getGenotype("A"), List.of(Allele.ALT_C, Allele.ALT_C), 61, null, null);
+                    } else {
+                        final Genotype partial = child.getGenotype("A");
+                        Assert.assertEquals(partial.getAlleles(), List.of(child.getReference(), Allele.NO_CALL));
+                        Assert.assertFalse(partial.isPhased());
+                        Assert.assertFalse(partial.hasExtendedAttribute(VCFConstants.PHASE_SET_KEY));
+                        assertPhysicalPhaseTags(partial, null, null);
+                    }
                     Assert.assertFalse(records.hasNext());
                 }
             }
@@ -4421,9 +4427,14 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
                 final Genotype gt = result.getGenotype("A");
                 // A partial GT regens as REF/C, so its original G phase cannot survive.
                 // The ALT/ALT genotype is unphased; compare its dosage independently of PGT.
-                Assert.assertEquals(gt.getAlleles(), partial ? List.of(Allele.REF_A, Allele.ALT_C) : alts);
-                Assert.assertEquals(gt.isPhased(), partial);
-                Assert.assertEquals(String.valueOf(gt.getExtendedAttribute(VCFConstants.PHASE_SET_KEY)), Integer.toString(ps));
+                if (partial) {
+                    Assert.assertEquals(gt.getAlleles(), List.of(Allele.REF_A, Allele.ALT_C));
+                } else {
+                    Assert.assertEquals(gt.getPloidy(), 2);
+                    Assert.assertEquals(new HashSet<>(gt.getAlleles()), Set.of(Allele.ALT_G, Allele.ALT_C));
+                }
+                Assert.assertFalse(gt.isPhased());
+                Assert.assertFalse(gt.hasExtendedAttribute(VCFConstants.PHASE_SET_KEY));
                 assertPhysicalPhaseTags(gt, partial ? null : expectedPgt, partial ? null : pid);
                 Assert.assertFalse(records.hasNext());
                 if (!partial) {
@@ -4431,7 +4442,7 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
                         final Genotype anchor = anchorRecords.next().getGenotype("A");
                         Assert.assertEquals(anchor.getAlleles(), List.of(Allele.REF_A, Allele.ALT_T));
                         Assert.assertFalse(anchor.isPhased());
-                        Assert.assertEquals(String.valueOf(anchor.getExtendedAttribute(VCFConstants.PHASE_SET_KEY)), "70");
+                        Assert.assertFalse(anchor.hasExtendedAttribute(VCFConstants.PHASE_SET_KEY));
                         assertPhysicalPhaseTags(anchor, "0|1", pid);
                         Assert.assertFalse(anchorRecords.hasNext());
                     }
