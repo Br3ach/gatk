@@ -7,6 +7,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.broadinstitute.hellbender.tools.walkers.annotator.VariantAnnotatorEngine;
 import org.broadinstitute.hellbender.utils.SimpleInterval;
 import org.broadinstitute.hellbender.utils.variant.GATKVCFConstants;
@@ -71,7 +72,7 @@ public class ReferenceConfidenceVariantContextMergerMLEACUnitTest {
         private final List<String> messages = new ArrayList<>();
 
         private WarningCapture() {
-            super("mleac-warning-capture", null, null, false);
+            super("mleac-warning-capture", null, null, false, Property.EMPTY_ARRAY);
         }
 
         @Override
