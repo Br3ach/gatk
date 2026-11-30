@@ -3055,11 +3055,11 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         final VariantContext combinedCall = genotypeForcedSpanningDeletion(combined, "fabricated:65-65", "fabricated", 65).stream()
                 .filter(vc -> vc.getStart() == 65).findFirst().orElseThrow();
         final Genotype combinedGenotype = combinedCall.getGenotype("spanning");
-        Assert.assertEquals(combinedGenotype.getAlleles(), List.of(Allele.create("G"), combinedCall.getReference()));
-        Assert.assertTrue(combinedGenotype.isPhased());
-        Assert.assertEquals(combinedGenotype.getExtendedAttribute("PS").toString(), "40");
-        Assert.assertEquals(combinedGenotype.getExtendedAttribute("PID"), "groupB");
-        Assert.assertEquals(combinedGenotype.getExtendedAttribute("PGT"), "1|0");
+        // Editing GT to .|. by hand does not prove that an indexed phase tag survived masking.
+        Assert.assertEquals(combinedGenotype.getAlleles(), List.of(combinedCall.getReference(), Allele.ALT_G));
+        Assert.assertFalse(combinedGenotype.isPhased());
+        Assert.assertFalse(combinedGenotype.hasExtendedAttribute(VCFConstants.PHASE_SET_KEY));
+        assertPhysicalPhaseTags(combinedGenotype, null, null);
 
         final File ambiguous = writeRegressionGvcf(placeholder.replace("T\t*,G,<NON_REF>", "T\tC,G,<NON_REF>")
                 .replace(":40:groupB:2|0", ":40:groupB:1|0"));
@@ -4125,7 +4125,11 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         Assert.assertEquals(compatible.getAlleles(), List.of(Allele.REF_A, Allele.ALT_G));
         Assert.assertFalse(compatible.isPhased());
         assertPhysicalPhaseTags(compatible, "0|1", "legacyB");
-        assertPhysicalPhase(result.get(73).getGenotype("B"), List.of(Allele.REF_A, Allele.ALT_G), 61, null, null);
+        final Genotype contradictory = result.get(73).getGenotype("B");
+        Assert.assertEquals(contradictory.getAlleles(), List.of(Allele.REF_A, Allele.ALT_G));
+        Assert.assertFalse(contradictory.isPhased());
+        Assert.assertFalse(contradictory.hasExtendedAttribute(VCFConstants.PHASE_SET_KEY));
+        assertPhysicalPhaseTags(contradictory, null, null);
         final Genotype regeneratedHomAlt = result.get(74).getGenotype("B");
         Assert.assertEquals(regeneratedHomAlt.getAlleles(), List.of(Allele.ALT_G, Allele.ALT_G));
         assertPhysicalPhaseTags(regeneratedHomAlt, "0|1", "legacyB");
@@ -4142,8 +4146,13 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
             final Allele alt = "-reordered".equals(suffix) ? Allele.ALT_C : Allele.ALT_G;
             final boolean known = "-source-known".equals(suffix);
             Assert.assertEquals(gt.getAlleles(), List.of(Allele.REF_A, alt));
-            Assert.assertEquals(String.valueOf(gt.getExtendedAttribute(VCFConstants.PHASE_SET_KEY)), "70");
-            assertPhysicalPhaseTags(gt, known ? "0|1" : null, known ? "70_A_C" : null);
+            if (known) {
+                assertPhysicalPhase(gt, List.of(Allele.REF_A, alt), 70, "0|1", "70_A_C");
+            } else {
+                Assert.assertFalse(gt.isPhased());
+                Assert.assertFalse(gt.hasExtendedAttribute(VCFConstants.PHASE_SET_KEY));
+                assertPhysicalPhaseTags(gt, null, null);
+            }
         }
     }
 
@@ -4247,7 +4256,7 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         assertPhysicalPhase(merged.getGenotype("A"), callGenotypes ? sourceCall : List.of(Allele.NO_CALL, Allele.NO_CALL),
                 75, mergedPgt, phaseId);
 
-        // No-call provenance is still unavailable to GenotypeGVCFs, even after Combine remaps the tag.
+        // The verified tag cannot be kept when the final call changes from G/G to C/C.
         final boolean keepPhase = callGenotypes;
         final List<Allele> outputCall = callGenotypes ? sourceCall : List.of(Allele.ALT_C, Allele.ALT_C);
         final List<Allele> outputAlts = callGenotypes ? merged.getAlternateAlleles().subList(0, 2) : List.of(Allele.ALT_C);
@@ -4262,8 +4271,15 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
                 final VariantContext record = records.next();
                 Assert.assertEquals(record.getStart(), 75);
                 Assert.assertEquals(record.getAlternateAlleles(), outputAlts);
-                assertPhysicalPhase(record.getGenotype("A"), outputCall, 75,
-                        keepPhase ? mergedPgt : null, keepPhase ? phaseId : null);
+                final Genotype gt = record.getGenotype("A");
+                if (keepPhase) {
+                    assertPhysicalPhase(gt, outputCall, 75, mergedPgt, phaseId);
+                } else {
+                    Assert.assertEquals(gt.getAlleles(), outputCall);
+                    Assert.assertFalse(gt.isPhased());
+                    Assert.assertFalse(gt.hasExtendedAttribute(VCFConstants.PHASE_SET_KEY));
+                    assertPhysicalPhaseTags(gt, null, null);
+                }
                 Assert.assertFalse(records.hasNext());
             }
         }
