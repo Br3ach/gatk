@@ -4280,11 +4280,15 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
         final File source = createTempFile("verifiedPhaseSource", ".g.vcf");
         final File partner = createTempFile("verifiedPhasePartner", ".g.vcf");
         final String phase = reversePhase ? "2|0" : "0|2";
-        final String sourceRecords = columns + "A\n" + parent + "0/0:40,0,0:40:70:0,100,180,200,200,200\n"
+        final String anchor = "fabricated\t40\tanchor\tA\tC,<NON_REF>\t.\t.\tDP=40\t";
+        final String sourceRecords = columns + "A\n"
+                + anchor + "GT:AD:DP:GQ:PL:PS:PID:PGT\t0|1:20,20,0:40:90:90,0,90,200,200,200:40:groupA:0|1\n"
+                + parent + "0/0:40,0,0:40:70:0,100,180,200,200,200\n"
                 + child + "*,G,<NON_REF>\t.\t.\tDP=40\tGT:AD:DP:GQ:PL:PS:PID:PGT\t"
                 + phase + ":20,0,20,0:40:90:90,120,120,0,120,90,200,200,200,200:40:groupA:" + phase + "\n";
         Files.writeString(source.toPath(), header + sourceRecords);
         Files.writeString(partner.toPath(), header + columns + "B\n"
+                + anchor + "GT:AD:DP:GQ:PL\t0/0:40,0,0:40:70:0,100,180,200,200,200\n"
                 + parent + "0/1:20,20,0:40:70:70,0,80,200,200,200\n"
                 + child + "G,<NON_REF>\t.\t.\tDP=40\tGT:AD:DP:GQ:PL\t0/1:20,20,0:40:70:90,0,90,200,200,200\n");
 
@@ -4300,7 +4304,7 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
             Assert.assertEquals(reader.getFileHeader().getMetaDataLine(marker.getKey()), marker);
         }
 
-        final File output = runPhaseGenotyping(combined, reference, new SimpleInterval("fabricated", 61, 65), "ordinary");
+        final File output = runPhaseGenotyping(combined, reference, new SimpleInterval("fabricated", 40, 65), "ordinary");
         try (final VCFFileReader reader = new VCFFileReader(output, true);
              final var records = reader.query("fabricated", 65, 65)) {
             final VariantContext call = phaseHandoffChild(records);
@@ -4309,6 +4313,14 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
             final List<Allele> phasedAlleles = reversePhase ? List.of(Allele.ALT_G, call.getReference())
                     : List.of(call.getReference(), Allele.ALT_G);
             assertPhysicalPhase(call.getGenotype("A"), phasedAlleles, 40, reversePhase ? "1|0" : "0|1", "groupA");
+            try (final var anchorRecords = reader.query("fabricated", 40, 40)) {
+                final VariantContext anchorCall = anchorRecords.next();
+                Assert.assertEquals(anchorCall.getStart(), 40);
+                final Genotype anchorGenotype = anchorCall.getGenotype("A");
+                assertPhysicalPhase(anchorGenotype, List.of(anchorCall.getReference(), Allele.ALT_C), 40, "0|1", "groupA");
+                Assert.assertEquals(call.getGenotype("A").getAllele(1).equals(Allele.ALT_G), !reversePhase,
+                        "The downstream ALT must preserve its relative phase to the anchor ALT in slot 1");
+            }
             Assert.assertNull(reader.getFileHeader().getMetaDataLine(marker.getKey()));
         }
 
@@ -5248,12 +5260,6 @@ public class GenotypeGVCFsIntegrationTest extends CommandLineProgramTest {
             return indexed.stream().filter(vc -> !vc.getAlternateAlleles().equals(List.of(Allele.NON_REF_ALLELE)))
                     .collect(Collectors.toMap(VariantContext::getStart, vc -> vc));
         }
-    }
-
-    private int phaseCopy(final Genotype genotype, final Allele allele) {
-        Assert.assertTrue(genotype.isPhased());
-        Assert.assertEquals(Collections.frequency(genotype.getAlleles(), allele), 1);
-        return genotype.getAlleles().indexOf(allele);
     }
 
     @Test
