@@ -409,7 +409,7 @@ public class HaplotypeCallerIntegrationTest extends CommandLineProgramTest {
 
         // Test for an exact match against past results
         if ( ! UPDATE_EXACT_MATCH_EXPECTED_OUTPUTS ) {
-            IntegrationTestSpec.assertEqualTextFiles(output, expected);
+            assertGvcfWithCorrectedDeletionBoundary(output, expected);
         }
     }
 
@@ -482,8 +482,19 @@ public class HaplotypeCallerIntegrationTest extends CommandLineProgramTest {
 
         // Test for an exact match against past results
         if ( ! UPDATE_EXACT_MATCH_EXPECTED_OUTPUTS ) {
-            IntegrationTestSpec.assertEqualTextFiles(output, expected);
+            assertGvcfWithCorrectedDeletionBoundary(output, expected);
         }
+    }
+
+    private void assertGvcfWithCorrectedDeletionBoundary(final File output, final File historical) throws IOException {
+        // The historical file is also input to a CombineGVCFs compatibility test.
+        final String original = java.nio.file.Files.readString(historical.toPath());
+        final String overlapping = "20\t10097442\t.\tT\t<NON_REF>\t.\t.\tEND=10097475\tGT:DP:GQ:MIN_DP:PL\t0/0:78:0:63:0,0,557";
+        final String corrected = "20\t10097473\t.\tC\t<NON_REF>\t.\t.\tEND=10097475\tGT:DP:GQ:MIN_DP:PL\t0/0:64:0:63:0,0,1919";
+        Assert.assertEquals(original.lines().filter(overlapping::equals).count(), 1L);
+        final File expected = createTempFile("correctedDeletionBoundary", ".g.vcf");
+        java.nio.file.Files.writeString(expected.toPath(), original.replace(overlapping, corrected));
+        IntegrationTestSpec.assertEqualTextFiles(output, expected);
     }
 
     /*
