@@ -802,15 +802,16 @@ public class GenotypeGVCFsEngine
     // precedence over spanning records so the same sample's depth is not counted again.
     private List<VariantContext> getVariantSubsetToProcess(final Locatable loc, final List<VariantContext> preProcessedVariants,
                                                           final boolean outputNonVariants) {
-        final boolean selectExactStart = includeNonVariants
-                || (preProcessedVariants.size() > 1 && inputVCFHeader.getNGenotypeSamples() == 1);
-        if (selectExactStart || outputNonVariants) {
+        final boolean singleSample = inputVCFHeader.getNGenotypeSamples() == 1;
+        final boolean selectExactStart = includeNonVariants || (preProcessedVariants.size() > 1 && singleSample);
+        final boolean rejectDuplicateStarts = includeNonVariants || (outputNonVariants && singleSample);
+        if (selectExactStart || rejectDuplicateStarts) {
             final List<VariantContext> matchingStart =
                     preProcessedVariants.stream().filter(vc -> vc.getStart() == loc.getStart()).collect(Collectors.toList());
             if (selectExactStart && matchingStart.size() == 1) {
                 return matchingStart;
             }
-            if (outputNonVariants && matchingStart.size() > 1) {
+            if (rejectDuplicateStarts && matchingStart.size() > 1) {
                 throw new IllegalStateException(
                         String.format(
                                 "Variant input contains more than one variant starting at location: %s",
