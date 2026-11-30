@@ -1,8 +1,10 @@
 package org.broadinstitute.hellbender.tools.walkers;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.WriterAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.broadinstitute.hellbender.CommandLineProgramTest;
 import org.broadinstitute.hellbender.GATKBaseTest;
 import org.broadinstitute.hellbender.exceptions.UserException;
@@ -426,18 +428,22 @@ public final class ValidateVariantsIntegrationTest extends CommandLineProgramTes
 
     private String captureOverlapWarnings(final ArgumentsBuilder args) {
         final StringWriter warnings = new StringWriter();
-        final Logger validatorLogger = (Logger) LogManager.getLogger(ValidateVariants.class);
+        final LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        // Command-line startup refreshes logger instances, so attach to the persistent configuration.
+        final LoggerConfig validatorLogger = context.getConfiguration().getLoggerConfig(ValidateVariants.class.getName());
         final WriterAppender appender = WriterAppender.newBuilder()
                 .setName("validateVariantsOverlapTest")
                 .setTarget(warnings)
                 .build();
         appender.start();
-        validatorLogger.addAppender(appender);
+        validatorLogger.addAppender(appender, Level.WARN, null);
+        context.updateLoggers();
         try {
             runCommandLine(args.add("verbosity", "WARNING"));
             return warnings.toString();
         } finally {
-            validatorLogger.removeAppender(appender);
+            validatorLogger.removeAppender(appender.getName());
+            context.updateLoggers();
             appender.stop();
         }
     }
